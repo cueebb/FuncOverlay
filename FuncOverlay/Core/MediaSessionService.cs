@@ -65,6 +65,50 @@ namespace FuncOverlay.Core
         [DllImport("user32.dll", SetLastError = true)]
         private static extern bool SetWindowPos(IntPtr hWnd, IntPtr hWndInsertAfter, int X, int Y, int cx, int cy, uint uFlags);
 
+        [DllImport("user32.dll", SetLastError = true)]
+        private static extern uint SendInput(uint nInputs, INPUT[] pInputs, int cbSize);
+
+        private const uint INPUT_KEYBOARD = 1;
+        private const uint KEYEVENTF_KEYUP = 0x0002;
+        public static readonly UIntPtr InjectedKeyExtraInfo = new UIntPtr(0x46554E43u); // "FUNC"
+
+        [StructLayout(LayoutKind.Sequential)]
+        private struct INPUT
+        {
+            public uint type;
+            public INPUTUNION U;
+        }
+
+        [StructLayout(LayoutKind.Explicit)]
+        private struct INPUTUNION
+        {
+            [FieldOffset(0)]
+            public MOUSEINPUT mi;
+            [FieldOffset(0)]
+            public KEYBDINPUT ki;
+        }
+
+        [StructLayout(LayoutKind.Sequential)]
+        private struct MOUSEINPUT
+        {
+            public int dx;
+            public int dy;
+            public uint mouseData;
+            public uint dwFlags;
+            public uint time;
+            public UIntPtr dwExtraInfo;
+        }
+
+        [StructLayout(LayoutKind.Sequential)]
+        private struct KEYBDINPUT
+        {
+            public ushort wVk;
+            public ushort wScan;
+            public uint dwFlags;
+            public uint time;
+            public UIntPtr dwExtraInfo;
+        }
+
         private static readonly Dictionary<string, string> KnownAppNames =
             new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase)
             {
@@ -100,13 +144,19 @@ namespace FuncOverlay.Core
             new Dictionary<string, (string CacheKey, string Base64)>(StringComparer.OrdinalIgnoreCase);
 
         private GlobalSystemMediaTransportControlsSessionManager? _manager;
+        private bool _sessionsChangedSubscribed;
         private string? _selectedSourceId;
+        private volatile bool _hasExplicitSourceOverride;
+        private volatile bool _selectedSessionAlive;
         private bool _isActive;
         private int _refreshInFlight;
 
         public event Action<MediaSnapshot>? SnapshotUpdated;
 
         public MediaSnapshot LatestSnapshot { get; private set; } = new MediaSnapshot();
+
+        public bool ShouldInterceptHardwareMediaKeys =>
+            _hasExplicitSourceOverride && _selectedSessionAlive && !string.IsNullOrWhiteSpace(_selectedSourceId);
 
         public MediaSessionService(Dispatcher dispatcher)
         {
@@ -202,6 +252,10 @@ namespace FuncOverlay.Core
                         ok = await target.TryPauseAsync();
                         break;
 
+                    case "stop":
+                        ok = await target.TryStopAsync();
+                        break;
+
                     case "next":
                         ok = await target.TrySkipNextAsync();
                         break;
@@ -238,9 +292,79 @@ namespace FuncOverlay.Core
             return ok;
         }
 
+        public async Task ControlSelectedFromHardwareKeyAsync(string command, ushort fallbackVk)
+        {
+            try
+            {
+                var mgr = await EnsureManagerAsync().ConfigureAwait(false);
+                string? targetId = _selectedSourceId;
+                if (mgr != null && !string.IsNullOrWhiteSpace(targetId))
+                {
+                    var sessions = mgr.GetSessions();
+                    var exact = sessions?.FirstOrDefault(s =>
+                        s != null && string.Equals(s.SourceAppUserModelId, targetId, StringComparison.OrdinalIgnoreCase));
+
+                    if (exact != null)
+                    {
+                        await ControlAsync(command, targetId).ConfigureAwait(false);
+                        return;
+                    }
+                }
+
+                // Selected audio player is no longer running -> release override and pass key to Windows
+                _hasExplicitSourceOverride = false;
+                _selectedSessionAlive = false;
+                _selectedSourceId = null;
+                ReplayMediaVirtualKey(fallbackVk);
+            }
+            catch (Exception ex)
+            {
+                Debug.WriteLine($"ControlSelectedFromHardwareKeyAsync error: {ex.Message}");
+            }
+        }
+
+        private static void ReplayMediaVirtualKey(ushort vk)
+        {
+            try
+            {
+                var inputs = new INPUT[]
+                {
+                    new INPUT
+                    {
+                        type = INPUT_KEYBOARD,
+                        U = new INPUTUNION
+                        {
+                            ki = new KEYBDINPUT { wVk = vk, dwFlags = 0, dwExtraInfo = InjectedKeyExtraInfo }
+                        }
+                    },
+                    new INPUT
+                    {
+                        type = INPUT_KEYBOARD,
+                        U = new INPUTUNION
+                        {
+                            ki = new KEYBDINPUT { wVk = vk, dwFlags = KEYEVENTF_KEYUP, dwExtraInfo = InjectedKeyExtraInfo }
+                        }
+                    }
+                };
+                SendInput((uint)inputs.Length, inputs, Marshal.SizeOf<INPUT>());
+            }
+            catch { }
+        }
+
         public async Task SelectSourceAsync(string sourceId, bool focusWindow, IntPtr overlayHwnd)
         {
             _selectedSourceId = string.IsNullOrWhiteSpace(sourceId) ? null : sourceId.Trim();
+            _hasExplicitSourceOverride = !string.IsNullOrEmpty(_selectedSourceId);
+
+            var mgr = await EnsureManagerAsync().ConfigureAwait(false);
+            if (mgr != null)
+            {
+                UpdateSelectedSessionAlive(mgr);
+            }
+            else
+            {
+                _selectedSessionAlive = _hasExplicitSourceOverride;
+            }
 
             if (focusWindow && !string.IsNullOrEmpty(_selectedSourceId))
             {
@@ -264,6 +388,11 @@ namespace FuncOverlay.Core
                 {
                     _manager = await GlobalSystemMediaTransportControlsSessionManager.RequestAsync();
                 }
+                if (_manager != null && !_sessionsChangedSubscribed)
+                {
+                    _sessionsChangedSubscribed = true;
+                    _manager.SessionsChanged += OnManagerSessionsChanged;
+                }
                 return _manager;
             }
             catch (Exception ex)
@@ -274,6 +403,42 @@ namespace FuncOverlay.Core
             finally
             {
                 _initLock.Release();
+            }
+        }
+
+        private void OnManagerSessionsChanged(GlobalSystemMediaTransportControlsSessionManager sender, SessionsChangedEventArgs args)
+        {
+            UpdateSelectedSessionAlive(sender);
+            if (_isActive)
+            {
+                _ = RefreshAsync();
+            }
+        }
+
+        private void UpdateSelectedSessionAlive(GlobalSystemMediaTransportControlsSessionManager mgr)
+        {
+            try
+            {
+                string? targetId = _selectedSourceId;
+                if (string.IsNullOrWhiteSpace(targetId))
+                {
+                    _selectedSessionAlive = false;
+                    return;
+                }
+
+                var sessions = mgr.GetSessions();
+                bool found = sessions != null && sessions.Any(s =>
+                    s != null && string.Equals(s.SourceAppUserModelId, targetId, StringComparison.OrdinalIgnoreCase));
+                _selectedSessionAlive = found;
+                if (!found && _hasExplicitSourceOverride)
+                {
+                    _hasExplicitSourceOverride = false;
+                    _selectedSourceId = null;
+                }
+            }
+            catch
+            {
+                _selectedSessionAlive = false;
             }
         }
 
@@ -327,6 +492,11 @@ namespace FuncOverlay.Core
             }
 
             _selectedSourceId = selected.SourceAppUserModelId;
+            if (_hasExplicitSourceOverride)
+            {
+                _selectedSessionAlive = !string.IsNullOrEmpty(_selectedSourceId) &&
+                    sessionList.Any(s => string.Equals(s.SourceAppUserModelId, _selectedSourceId, StringComparison.OrdinalIgnoreCase));
+            }
             snap.selectedSourceId = selected.SourceAppUserModelId ?? string.Empty;
             snap.selectedSourceName = FormatFriendlyAppName(snap.selectedSourceId);
 
@@ -557,6 +727,11 @@ namespace FuncOverlay.Core
         public void Dispose()
         {
             Stop();
+            if (_manager != null && _sessionsChangedSubscribed)
+            {
+                try { _manager.SessionsChanged -= OnManagerSessionsChanged; } catch { }
+                _sessionsChangedSubscribed = false;
+            }
             _artCache.Clear();
             _initLock.Dispose();
         }

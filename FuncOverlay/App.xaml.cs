@@ -20,15 +20,22 @@ namespace FuncOverlay
 
         private void Application_Startup(object sender, System.Windows.StartupEventArgs e)
         {
+            bool startMinimized = e.Args != null && Array.Exists(
+                e.Args,
+                arg => string.Equals(arg?.Trim(), AppSettingsManager.MinimizeOnStartupArg, StringComparison.OrdinalIgnoreCase));
+
             _instanceMutex = new Mutex(true, SingleInstanceMutexName, out bool createdNew);
             if (!createdNew)
             {
-                try
+                if (!startMinimized)
                 {
-                    using EventWaitHandle existingEvt = EventWaitHandle.OpenExisting(ShowOverlayEventName);
-                    existingEvt.Set();
+                    try
+                    {
+                        using EventWaitHandle existingEvt = EventWaitHandle.OpenExisting(ShowOverlayEventName);
+                        existingEvt.Set();
+                    }
+                    catch { }
                 }
-                catch { }
 
                 Shutdown();
                 return;
@@ -71,8 +78,11 @@ namespace FuncOverlay
             _pluginManager.LoadAllPlugins();
 
             // Initialize MainWindow (Transparent Overlay Window)
-            _mainWindow = new MainWindow(_pluginManager);
-            _mainWindow.Show();
+            _mainWindow = new MainWindow(_pluginManager, startMinimized);
+            if (!startMinimized)
+            {
+                _mainWindow.Show();
+            }
 
             // Initialize System Tray with custom black & white tray popup
             _trayManager = new TrayIconManager();

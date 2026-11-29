@@ -1,11 +1,14 @@
 using System;
+using System.Collections.Generic;
 using System.IO;
 using System.Diagnostics;
+using System.Linq;
 using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Controls.Primitives;
 using System.Windows.Input;
 using System.Windows.Media;
+using System.Windows.Shapes;
 using System.Windows.Threading;
 using FuncOverlay.Core;
 using FuncOverlay.Dialogs;
@@ -52,6 +55,8 @@ namespace FuncOverlay
 
             HotkeyTextBox.Text = _mainWindow.HotkeyDisplayString;
 
+            SyncMonitorSettingsUI();
+
             _isInitializing = false;
 
             // Load and display installed plugins
@@ -78,9 +83,282 @@ namespace FuncOverlay
             AlphaSlider.Value = Math.Round(_mainWindow.OverlayOpacity * 100);
             AlphaValueText.Text = $"{Math.Round(_mainWindow.OverlayOpacity * 100)}%";
             HotkeyTextBox.Text = _mainWindow.HotkeyDisplayString;
+            SyncMonitorSettingsUI();
             _isInitializing = false;
 
             RefreshInstalledPluginsList();
+        }
+
+        private void SyncMonitorSettingsUI()
+        {
+            string mode = AppSettingsManager.NormalizeMonitorMode(_mainWindow.MonitorMode);
+            foreach (object? item in MonitorModeComboBox.Items)
+            {
+                if (item is ComboBoxItem cbi && string.Equals(cbi.Tag?.ToString(), mode, StringComparison.OrdinalIgnoreCase))
+                {
+                    MonitorModeComboBox.SelectedItem = cbi;
+                    break;
+                }
+            }
+
+            UpdateMonitorGroupsVisibility(mode);
+            RefreshMonitorPriorityLists();
+        }
+
+        private void UpdateMonitorGroupsVisibility(string mode)
+        {
+            MultiMonitorGroupPanel.Visibility = mode == "multiple" ? Visibility.Visible : Visibility.Collapsed;
+            SingleMonitorGroupPanel.Visibility = mode == "single" ? Visibility.Visible : Visibility.Collapsed;
+            MouseMonitorHintPanel.Visibility = mode == "mouse" ? Visibility.Visible : Visibility.Collapsed;
+        }
+
+        private void RefreshMonitorPriorityLists()
+        {
+            var connected = _mainWindow.SyncMonitorListsWithSystem(saveIfChanged: false);
+
+            PopulateReorderableMonitorList(
+                DefaultMonitorListPanel,
+                _mainWindow.DefaultMonitorOrder,
+                connected,
+                newOrder =>
+                {
+                    _mainWindow.DefaultMonitorOrder = newOrder;
+                    _mainWindow.SaveSettings();
+                    _mainWindow.ReloadOverlayContent();
+                    RefreshMonitorPriorityLists();
+                    RefreshInstalledPluginsList();
+                });
+
+            PopulateReorderableMonitorList(
+                SingleMonitorListPanel,
+                _mainWindow.SingleMonitorOrder,
+                connected,
+                newOrder =>
+                {
+                    _mainWindow.SingleMonitorOrder = newOrder;
+                    _mainWindow.SaveSettings();
+                    _mainWindow.ReloadOverlayContent();
+                    RefreshMonitorPriorityLists();
+                });
+        }
+
+        private void MonitorModeComboBox_SelectionChanged(object sender, SelectionChangedEventArgs e)
+        {
+            if (_isInitializing || _mainWindow == null) return;
+            if (MonitorModeComboBox.SelectedItem is ComboBoxItem sel && sel.Tag is string modeTag)
+            {
+                string mode = AppSettingsManager.NormalizeMonitorMode(modeTag);
+                _mainWindow.MonitorMode = mode;
+                UpdateMonitorGroupsVisibility(mode);
+                _mainWindow.SaveSettings();
+                _mainWindow.ReloadOverlayContent();
+                RefreshMonitorPriorityLists();
+            }
+        }
+
+        private void PopulateReorderableMonitorList(
+            StackPanel container,
+            IEnumerable<string>? savedOrder,
+            IReadOnlyList<MonitorDescriptor> connected,
+            Action<List<string>> onOrderChanged)
+        {
+            container.Children.Clear();
+
+            List<string> synced = MonitorManager.SyncOrder(savedOrder, connected, _mainWindow.MonitorFriendlyNames);
+            if (synced.Count == 0)
+            {
+                container.Children.Add(new TextBlock
+                {
+                    Text = "No active monitors detected.",
+                    FontSize = 11,
+                    Foreground = new SolidColorBrush(MediaColor.FromRgb(161, 161, 170)),
+                    Margin = new Thickness(0, 2, 0, 2)
+                });
+                return;
+            }
+
+            var connectedMap = connected.ToDictionary(m => m.Id, StringComparer.OrdinalIgnoreCase);
+
+            for (int idx = 0; idx < synced.Count; idx++)
+            {
+                int currentIndex = idx;
+                string monitorId = synced[idx];
+                bool isConnected = connectedMap.TryGetValue(monitorId, out MonitorDescriptor? desc);
+
+                string label = isConnected && desc != null
+                    ? desc.DisplayLabel
+                    : (_mainWindow.MonitorFriendlyNames.TryGetValue(monitorId, out string? cachedLabel) && !string.IsNullOrWhiteSpace(cachedLabel)
+                        ? cachedLabel
+                        : monitorId);
+
+                Border rowBorder = new Border
+                {
+                    Background = new SolidColorBrush(MediaColor.FromRgb(9, 9, 11)),
+                    BorderBrush = new SolidColorBrush(MediaColor.FromRgb(39, 39, 42)),
+                    BorderThickness = new Thickness(1),
+                    CornerRadius = new CornerRadius(6),
+                    Padding = new Thickness(10, 7, 10, 7),
+                    Margin = new Thickness(0, 0, 0, idx == synced.Count - 1 ? 0 : 6)
+                };
+
+                Grid rowGrid = new Grid();
+                rowGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+                rowGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+                rowGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+                rowGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+
+                TextBlock rankText = new TextBlock
+                {
+                    Text = $"{idx + 1}.",
+                    FontFamily = new MediaFontFamily("Consolas"),
+                    FontSize = 11,
+                    FontWeight = FontWeights.Bold,
+                    Foreground = new SolidColorBrush(MediaColor.FromRgb(161, 161, 170)),
+                    VerticalAlignment = VerticalAlignment.Center,
+                    Margin = new Thickness(0, 0, 8, 0)
+                };
+
+                Ellipse statusDot = new Ellipse
+                {
+                    Width = 7,
+                    Height = 7,
+                    Fill = isConnected
+                        ? MediaBrushes.White
+                        : new SolidColorBrush(MediaColor.FromRgb(82, 82, 91)),
+                    VerticalAlignment = VerticalAlignment.Center,
+                    Margin = new Thickness(0, 0, 8, 0)
+                };
+
+                StackPanel labelCol = new StackPanel
+                {
+                    VerticalAlignment = VerticalAlignment.Center,
+                    Margin = new Thickness(0, 0, 10, 0)
+                };
+                labelCol.Children.Add(new TextBlock
+                {
+                    Text = label,
+                    FontSize = 11.5,
+                    FontWeight = isConnected ? FontWeights.Medium : FontWeights.Normal,
+                    Foreground = isConnected
+                        ? MediaBrushes.White
+                        : new SolidColorBrush(MediaColor.FromRgb(113, 113, 122)),
+                    TextTrimming = TextTrimming.CharacterEllipsis
+                });
+                if (!isConnected)
+                {
+                    labelCol.Children.Add(new TextBlock
+                    {
+                        Text = "Disconnected (position saved for auto-restore)",
+                        FontSize = 9.5,
+                        Foreground = new SolidColorBrush(MediaColor.FromRgb(82, 82, 91)),
+                        TextTrimming = TextTrimming.CharacterEllipsis
+                    });
+                }
+
+                StackPanel actionsPanel = new StackPanel
+                {
+                    Orientation = Orientation.Horizontal,
+                    VerticalAlignment = VerticalAlignment.Center
+                };
+
+                Button upBtn = CreateMiniReorderButton("M3,9 L7,5 L11,9", "Move up (higher priority)", currentIndex > 0);
+                upBtn.Margin = new Thickness(0, 0, 4, 0);
+                upBtn.Click += (s, e) =>
+                {
+                    if (currentIndex <= 0) return;
+                    var reordered = new List<string>(synced);
+                    (reordered[currentIndex - 1], reordered[currentIndex]) = (reordered[currentIndex], reordered[currentIndex - 1]);
+                    onOrderChanged(reordered);
+                };
+
+                Button downBtn = CreateMiniReorderButton("M3,5 L7,9 L11,5", "Move down (lower priority)", currentIndex < synced.Count - 1);
+                downBtn.Click += (s, e) =>
+                {
+                    if (currentIndex >= synced.Count - 1) return;
+                    var reordered = new List<string>(synced);
+                    (reordered[currentIndex + 1], reordered[currentIndex]) = (reordered[currentIndex], reordered[currentIndex + 1]);
+                    onOrderChanged(reordered);
+                };
+
+                actionsPanel.Children.Add(upBtn);
+                actionsPanel.Children.Add(downBtn);
+
+                if (!isConnected)
+                {
+                    Button removeBtn = CreateMiniReorderButton("M4,4 L10,10 M10,4 L4,10", "Remove disconnected monitor from list", true);
+                    removeBtn.Margin = new Thickness(4, 0, 0, 0);
+                    removeBtn.Click += (s, e) =>
+                    {
+                        var reordered = new List<string>(synced);
+                        reordered.RemoveAt(currentIndex);
+                        onOrderChanged(reordered);
+                    };
+                    actionsPanel.Children.Add(removeBtn);
+                }
+
+                Grid.SetColumn(rankText, 0);
+                Grid.SetColumn(statusDot, 1);
+                Grid.SetColumn(labelCol, 2);
+                Grid.SetColumn(actionsPanel, 3);
+
+                rowGrid.Children.Add(rankText);
+                rowGrid.Children.Add(statusDot);
+                rowGrid.Children.Add(labelCol);
+                rowGrid.Children.Add(actionsPanel);
+
+                rowBorder.Child = rowGrid;
+                container.Children.Add(rowBorder);
+            }
+        }
+
+        private Button CreateMiniReorderButton(string pathData, string tooltip, bool isEnabled)
+        {
+            Button btn = new Button
+            {
+                Width = 24,
+                Height = 24,
+                IsEnabled = isEnabled,
+                Style = (Style)FindResource("WindowControlButtonStyle"),
+                Background = new SolidColorBrush(MediaColor.FromRgb(24, 24, 27)),
+                Opacity = isEnabled ? 1.0 : 0.35,
+                ToolTip = tooltip,
+                Content = new System.Windows.Shapes.Path
+                {
+                    Data = Geometry.Parse(pathData),
+                    Stroke = isEnabled
+                        ? MediaBrushes.White
+                        : new SolidColorBrush(MediaColor.FromRgb(113, 113, 122)),
+                    StrokeThickness = 1.5,
+                    StrokeStartLineCap = PenLineCap.Round,
+                    StrokeEndLineCap = PenLineCap.Round,
+                    StrokeLineJoin = PenLineJoin.Round,
+                    Width = 14,
+                    Height = 14,
+                    HorizontalAlignment = HorizontalAlignment.Center,
+                    VerticalAlignment = VerticalAlignment.Center
+                }
+            };
+            return btn;
+        }
+
+        private static UIElement CreateCollapseArrowGlyph(bool isMinimized)
+        {
+            // ">" when minimized, "^" when maximized
+            string pathData = isMinimized ? "M4,2 L8,6 L4,10" : "M2,8 L6,4 L10,8";
+            return new System.Windows.Shapes.Path
+            {
+                Data = Geometry.Parse(pathData),
+                Stroke = new SolidColorBrush(MediaColor.FromRgb(212, 212, 216)),
+                StrokeThickness = 1.6,
+                StrokeStartLineCap = PenLineCap.Round,
+                StrokeEndLineCap = PenLineCap.Round,
+                StrokeLineJoin = PenLineJoin.Round,
+                Width = 12,
+                Height = 12,
+                Stretch = Stretch.None,
+                HorizontalAlignment = HorizontalAlignment.Center,
+                VerticalAlignment = VerticalAlignment.Center
+            };
         }
 
         private void ShowToast(string message)
@@ -376,18 +654,130 @@ namespace FuncOverlay
                 BorderBrush = new SolidColorBrush(MediaColor.FromRgb(39, 39, 42)),
                 BorderThickness = new Thickness(1),
                 CornerRadius = new CornerRadius(10),
-                Padding = new Thickness(16),
+                Padding = plugin.Metadata.minimized ? new Thickness(14, 10, 14, 10) : new Thickness(16),
                 Margin = new Thickness(0, 0, 0, 12)
             };
 
+            border.Child = BuildPluginCardContent(plugin, border);
+            return border;
+        }
+
+        private UIElement BuildPluginCardContent(PluginFolderItem plugin, Border cardBorder)
+        {
+            bool isMinimized = plugin.Metadata.minimized;
+            cardBorder.Padding = isMinimized ? new Thickness(14, 10, 14, 10) : new Thickness(16);
+
+            Button minimizeBtn = new Button
+            {
+                Width = 24,
+                Height = 24,
+                Style = (Style)FindResource("WindowControlButtonStyle"),
+                Background = new SolidColorBrush(MediaColor.FromRgb(24, 24, 27)),
+                ToolTip = isMinimized ? "Expand plugin details" : "Minimize plugin details",
+                Content = CreateCollapseArrowGlyph(isMinimized),
+                Margin = new Thickness(0, 0, 10, 0),
+                VerticalAlignment = isMinimized ? VerticalAlignment.Center : VerticalAlignment.Top
+            };
+            minimizeBtn.Click += (s, e) =>
+            {
+                bool nextMinimized = !plugin.Metadata.minimized;
+                plugin.Metadata.minimized = nextMinimized;
+                _pluginManager.SetPluginMinimized(plugin.FolderName, nextMinimized);
+                cardBorder.Child = BuildPluginCardContent(plugin, cardBorder);
+            };
+
+            if (isMinimized)
+            {
+                // Minimized Single-Row Layout: [>] [Name] [Trimmed Description] [Enabled Switch]
+                Grid minRow = new Grid();
+                minRow.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto }); // > arrow
+                minRow.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto }); // Name
+                minRow.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) }); // Description (trimmed to fit row)
+                minRow.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto }); // Switch
+
+                Grid.SetColumn(minimizeBtn, 0);
+                minRow.Children.Add(minimizeBtn);
+
+                TextBlock minName = new TextBlock
+                {
+                    Text = plugin.Metadata.name,
+                    FontWeight = FontWeights.SemiBold,
+                    FontSize = 13,
+                    Foreground = MediaBrushes.White,
+                    VerticalAlignment = VerticalAlignment.Center,
+                    TextWrapping = TextWrapping.NoWrap,
+                    TextTrimming = TextTrimming.CharacterEllipsis,
+                    MaxWidth = 175
+                };
+                Grid.SetColumn(minName, 1);
+                minRow.Children.Add(minName);
+
+                TextBlock minDesc = new TextBlock
+                {
+                    Text = plugin.Metadata.description,
+                    FontSize = 11,
+                    Foreground = new SolidColorBrush(MediaColor.FromRgb(161, 161, 170)),
+                    VerticalAlignment = VerticalAlignment.Center,
+                    TextWrapping = TextWrapping.NoWrap,
+                    TextTrimming = TextTrimming.CharacterEllipsis,
+                    Margin = new Thickness(12, 0, 12, 0)
+                };
+                Grid.SetColumn(minDesc, 2);
+                minRow.Children.Add(minDesc);
+
+                StackPanel minToggleRow = new StackPanel
+                {
+                    Orientation = Orientation.Horizontal,
+                    VerticalAlignment = VerticalAlignment.Center
+                };
+                TextBlock minStateText = new TextBlock
+                {
+                    Text = plugin.Metadata.enabled ? "Enabled" : "Disabled",
+                    FontSize = 11,
+                    FontWeight = FontWeights.Medium,
+                    Foreground = plugin.Metadata.enabled
+                        ? MediaBrushes.White
+                        : new SolidColorBrush(MediaColor.FromRgb(161, 161, 170)),
+                    VerticalAlignment = VerticalAlignment.Center,
+                    Margin = new Thickness(0, 0, 8, 0)
+                };
+                CheckBox minToggle = new CheckBox
+                {
+                    Style = (Style)FindResource("ToggleSwitchStyle"),
+                    IsChecked = plugin.Metadata.enabled,
+                    VerticalAlignment = VerticalAlignment.Center
+                };
+                minToggle.Click += (s, e) =>
+                {
+                    bool isNowEnabled = minToggle.IsChecked == true;
+                    plugin.Metadata.enabled = isNowEnabled;
+                    minStateText.Text = isNowEnabled ? "Enabled" : "Disabled";
+                    minStateText.Foreground = isNowEnabled
+                        ? MediaBrushes.White
+                        : new SolidColorBrush(MediaColor.FromRgb(161, 161, 170));
+                    _pluginManager.SetPluginEnabled(plugin.FolderName, isNowEnabled);
+                    _mainWindow.ReloadOverlayContent();
+                };
+                minToggleRow.Children.Add(minStateText);
+                minToggleRow.Children.Add(minToggle);
+                Grid.SetColumn(minToggleRow, 3);
+                minRow.Children.Add(minToggleRow);
+
+                return minRow;
+            }
+
             StackPanel container = new StackPanel();
 
-            // Top Row: Name & Description on left, Enabled/Disabled slider + Buttons stacked vertically on right
+            // Top Row: [Arrow ^] + Name & Description on left, Enabled/Disabled slider + Buttons stacked vertically on right
             Grid topRow = new Grid();
+            topRow.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
             topRow.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
             topRow.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
 
-            // Left: Name & Description
+            Grid.SetColumn(minimizeBtn, 0);
+            topRow.Children.Add(minimizeBtn);
+
+            // Middle: Name & Description
             StackPanel infoPanel = new StackPanel { Margin = new Thickness(0, 0, 16, 0) };
             WrapPanel nameRow = new WrapPanel { Orientation = Orientation.Horizontal, Margin = new Thickness(0, 0, 0, 2) };
             TextBlock nameText = new TextBlock
@@ -428,7 +818,7 @@ namespace FuncOverlay
             };
             infoPanel.Children.Add(nameRow);
             infoPanel.Children.Add(descText);
-            Grid.SetColumn(infoPanel, 0);
+            Grid.SetColumn(infoPanel, 1);
             topRow.Children.Add(infoPanel);
 
             // Right: Enabled / Disabled on/off slider ABOVE Open Folder & Delete Plugin buttons
@@ -516,12 +906,12 @@ namespace FuncOverlay
             buttonPanel.Children.Add(deleteBtn);
             rightControls.Children.Add(buttonPanel);
 
-            Grid.SetColumn(rightControls, 1);
+            Grid.SetColumn(rightControls, 2);
             topRow.Children.Add(rightControls);
 
             container.Children.Add(topRow);
 
-            // Position, 9-Point Anchor (Screen or Other Plugin) & Lock Position
+            // Position, 9-Point Anchor (Screen or Other Plugin), Monitor Order & Lock Position
             container.Children.Add(CreatePositionAndAnchorBox(plugin));
 
             // Bottom: Plugin Settings (Defined by metadata.json: string, int, bool, select)
@@ -659,8 +1049,7 @@ namespace FuncOverlay
                 container.Children.Add(settingsBox);
             }
 
-            border.Child = container;
-            return border;
+            return container;
         }
 
         private Border CreatePositionAndAnchorBox(PluginFolderItem plugin)
@@ -1049,6 +1438,56 @@ namespace FuncOverlay
                     CommitPositionAndAnchor();
                 }
             };
+
+            // 4. Per-plugin Monitor priority list (stored in metadata.json position.monitors)
+            posPanel.Children.Add(new Border
+            {
+                Height = 1,
+                Background = new SolidColorBrush(MediaColor.FromRgb(24, 24, 27)),
+                Margin = new Thickness(0, 12, 0, 10)
+            });
+
+            posPanel.Children.Add(new TextBlock
+            {
+                Text = "Monitor",
+                FontSize = 11.5,
+                FontWeight = FontWeights.Medium,
+                Foreground = new SolidColorBrush(MediaColor.FromRgb(228, 228, 231)),
+                Margin = new Thickness(0, 0, 0, 2)
+            });
+            posPanel.Children.Add(new TextBlock
+            {
+                Text = "Priority order of displays for this plugin (active in Multiple monitors mode; saved in metadata.json).",
+                FontSize = 10,
+                Foreground = new SolidColorBrush(MediaColor.FromRgb(113, 113, 122)),
+                TextWrapping = TextWrapping.Wrap,
+                Margin = new Thickness(0, 0, 0, 8)
+            });
+
+            StackPanel pluginMonitorsList = new StackPanel();
+            void RebuildPluginMonitorsList()
+            {
+                var connectedNow = _mainWindow.SyncMonitorListsWithSystem(saveIfChanged: false);
+                List<string> seedOrder = (plugin.Metadata.position?.monitors != null && plugin.Metadata.position.monitors.Count > 0)
+                    ? plugin.Metadata.position.monitors
+                    : _mainWindow.DefaultMonitorOrder;
+
+                PopulateReorderableMonitorList(
+                    pluginMonitorsList,
+                    seedOrder,
+                    connectedNow,
+                    newOrder =>
+                    {
+                        plugin.Metadata.position ??= new PluginPosition();
+                        plugin.Metadata.position.monitors = new List<string>(newOrder);
+                        _pluginManager.UpdatePluginMonitors(plugin.Metadata.id, newOrder);
+                        _mainWindow.ReloadOverlayContent();
+                        RebuildPluginMonitorsList();
+                    });
+            }
+
+            RebuildPluginMonitorsList();
+            posPanel.Children.Add(pluginMonitorsList);
 
             posBox.Child = posPanel;
             return posBox;

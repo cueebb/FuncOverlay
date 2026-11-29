@@ -14,6 +14,7 @@ namespace FuncOverlay.Core
         public string anchor { get; set; } = "top-left";
         public string anchorTarget { get; set; } = "screen";
         public string targetAnchor { get; set; } = "top-left";
+        public List<string> monitors { get; set; } = new List<string>();
     }
 
     public class PluginSize
@@ -46,6 +47,7 @@ namespace FuncOverlay.Core
         public PluginSize size { get; set; } = new PluginSize();
         public bool enabled { get; set; } = true;
         public bool locked { get; set; } = false;
+        public bool minimized { get; set; } = false;
         public string widgetType { get; set; } = string.Empty;
         public List<PluginSettingDefinition>? settingsSchema { get; set; }
         public Dictionary<string, object?>? settings { get; set; }
@@ -97,6 +99,7 @@ namespace FuncOverlay.Core
                         if (meta != null)
                         {
                             meta.position ??= new PluginPosition();
+                            meta.position.monitors ??= new List<string>();
                             meta.position.anchor = NormalizeAnchor(meta.position.anchor);
                             meta.position.anchorTarget = string.IsNullOrWhiteSpace(meta.position.anchorTarget)
                                 ? "screen"
@@ -185,6 +188,37 @@ namespace FuncOverlay.Core
             catch (Exception ex)
             {
                 Debug.WriteLine($"Failed to update plugin locked state: {ex.Message}");
+            }
+            return false;
+        }
+
+        public bool SetPluginMinimized(string folderName, bool minimized)
+        {
+            try
+            {
+                string metadataPath = Path.Combine(PluginsDirectory, folderName, "metadata.json");
+                if (File.Exists(metadataPath))
+                {
+                    string json = File.ReadAllText(metadataPath);
+                    var meta = JsonSerializer.Deserialize<PluginMetadata>(json, new JsonSerializerOptions
+                    {
+                        PropertyNameCaseInsensitive = true
+                    });
+
+                    if (meta != null)
+                    {
+                        meta.minimized = minimized;
+                        string updatedJson = JsonSerializer.Serialize(meta, new JsonSerializerOptions { WriteIndented = true });
+                        File.WriteAllText(metadataPath, updatedJson);
+                        var loaded = FindFolderByPluginId(folderName);
+                        if (loaded != null) loaded.Metadata.minimized = minimized;
+                        return true;
+                    }
+                }
+            }
+            catch (Exception ex)
+            {
+                Debug.WriteLine($"Failed to update plugin minimized state: {ex.Message}");
             }
             return false;
         }
@@ -279,6 +313,28 @@ namespace FuncOverlay.Core
 
                 Directory.CreateDirectory(targetDir);
                 ZipFile.ExtractToDirectory(zipFilePath, targetDir, overwriteFiles: true);
+
+                // If zip wrapped plugin files inside a single subdirectory, promote its contents so metadata.json sits directly in targetDir
+                if (!File.Exists(Path.Combine(targetDir, "metadata.json")))
+                {
+                    string[] subDirs = Directory.GetDirectories(targetDir);
+                    if (subDirs.Length == 1 && File.Exists(Path.Combine(subDirs[0], "metadata.json")))
+                    {
+                        string nestedDir = subDirs[0];
+                        foreach (string file in Directory.GetFiles(nestedDir))
+                        {
+                            File.Move(file, Path.Combine(targetDir, Path.GetFileName(file)), overwrite: true);
+                        }
+                        foreach (string sub in Directory.GetDirectories(nestedDir))
+                        {
+                            string destSub = Path.Combine(targetDir, Path.GetFileName(sub));
+                            if (Directory.Exists(destSub)) Directory.Delete(destSub, recursive: true);
+                            Directory.Move(sub, destSub);
+                        }
+                        Directory.Delete(nestedDir, recursive: true);
+                    }
+                }
+
                 LoadAllPlugins();
                 return true;
             }
@@ -334,6 +390,7 @@ namespace FuncOverlay.Core
                         if (meta != null)
                         {
                             meta.position ??= new PluginPosition();
+                            meta.position.monitors ??= new List<string>();
                             meta.position.x = x;
                             meta.position.y = y;
                             if (anchor != null) meta.position.anchor = NormalizeAnchor(anchor);
@@ -362,6 +419,45 @@ namespace FuncOverlay.Core
             catch (Exception ex)
             {
                 Debug.WriteLine($"Failed to update plugin position: {ex.Message}");
+            }
+            return false;
+        }
+
+        public bool UpdatePluginMonitors(string pluginId, List<string> monitorIds)
+        {
+            try
+            {
+                foreach (var folder in LoadedPluginFolders)
+                {
+                    if (string.Equals(folder.Metadata.id, pluginId, StringComparison.OrdinalIgnoreCase) ||
+                        string.Equals(folder.FolderName, pluginId, StringComparison.OrdinalIgnoreCase))
+                    {
+                        string metadataPath = Path.Combine(folder.FolderPath, "metadata.json");
+                        if (!File.Exists(metadataPath)) return false;
+
+                        string json = File.ReadAllText(metadataPath);
+                        var meta = JsonSerializer.Deserialize<PluginMetadata>(json, new JsonSerializerOptions
+                        {
+                            PropertyNameCaseInsensitive = true
+                        });
+                        if (meta != null)
+                        {
+                            meta.position ??= new PluginPosition();
+                            meta.position.monitors = new List<string>(monitorIds);
+
+                            string updatedJson = JsonSerializer.Serialize(meta, new JsonSerializerOptions { WriteIndented = true });
+                            File.WriteAllText(metadataPath, updatedJson);
+
+                            folder.Metadata.position ??= new PluginPosition();
+                            folder.Metadata.position.monitors = new List<string>(monitorIds);
+                            return true;
+                        }
+                    }
+                }
+            }
+            catch (Exception ex)
+            {
+                Debug.WriteLine($"Failed to update plugin monitors: {ex.Message}");
             }
             return false;
         }

@@ -6,7 +6,7 @@
         AllowsTransparency="True"
         Background="Transparent"
         Topmost="True"
-        WindowState="Maximized"
+        WindowState="Normal"
         ResizeMode="NoResize"
         ShowInTaskbar="False">
     
@@ -56,7 +56,13 @@
                         </Border>
                         <StackPanel Grid.Column="1">
                             <TextBlock Text="Download a Plugin" FontWeight="SemiBold" Foreground="#FFFFFFFF" FontSize="13" />
-                            <TextBlock Text="Download any plugin folder from the official GitHub repository of the project." Foreground="#FFA1A1AA" FontSize="12" TextWrapping="Wrap" Margin="0,2,0,0" />
+                            <TextBlock Text="Download any plugin zip or release from the official GitHub releases page:" Foreground="#FFA1A1AA" FontSize="12" TextWrapping="Wrap" Margin="0,2,0,6" />
+                            <Border Background="#FF000000" BorderBrush="#FF27272A" BorderThickness="1" CornerRadius="6" Padding="10,6"
+                                    Cursor="Hand" MouseLeftButtonDown="NoPluginsGithubLink_MouseLeftButtonDown"
+                                    ToolTip="Open github.com/cueebb/funcoverlay/releases/latest">
+                                <TextBlock Text="https://github.com/cueebb/funcoverlay/releases/latest"
+                                           FontFamily="Consolas" FontSize="11" Foreground="#FFFFFFFF" TextDecorations="Underline" />
+                            </Border>
                         </StackPanel>
                     </Grid>
                 </Border>

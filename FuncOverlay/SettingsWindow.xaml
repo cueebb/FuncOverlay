@@ -489,7 +489,7 @@
                                         </Grid.ColumnDefinitions>
                                         <StackPanel Grid.Column="0" Margin="0,0,16,0">
                                             <TextBlock Text="Run on startup" FontWeight="SemiBold" FontSize="12" Foreground="#FFFFFFFF" />
-                                            <TextBlock Text="Automatically launch FuncOverlay in the background when Windows starts."
+                                            <TextBlock Text="Automatically launch FuncOverlay minimized on startup when Windows starts."
                                                        FontSize="11" Foreground="#FFA1A1AA" Margin="0,2,0,0" TextWrapping="Wrap" />
                                         </StackPanel>
                                         <CheckBox x:Name="RunOnStartupCheckBox"
@@ -561,7 +561,65 @@
                             </Border>
 
                             <!-- =============================================================== -->
-                            <!-- 2. PLUGINS SECTION                                              -->
+                            <!-- 2. MONITORS SECTION                                             -->
+                            <!-- =============================================================== -->
+                            <Border Background="#CC18181B" BorderBrush="#FF27272A" BorderThickness="1" CornerRadius="12" Padding="20" Margin="0,0,0,20">
+                                <StackPanel>
+                                    <TextBlock Text="MONITORS" FontSize="11" FontWeight="Bold" FontFamily="Consolas" Foreground="#FFE4E4E7" Margin="0,0,0,16" />
+
+                                    <!-- Mode Selector -->
+                                    <Grid Margin="0,0,0,4">
+                                        <Grid.ColumnDefinitions>
+                                            <ColumnDefinition Width="*" />
+                                            <ColumnDefinition Width="Auto" />
+                                        </Grid.ColumnDefinitions>
+                                        <StackPanel Grid.Column="0" Margin="0,0,16,0" VerticalAlignment="Center">
+                                            <TextBlock Text="Mode" FontWeight="SemiBold" FontSize="12" Foreground="#FFFFFFFF" />
+                                            <TextBlock Text="Choose which display(s) are tinted and where FuncOverlay opens."
+                                                       FontSize="11" Foreground="#FFA1A1AA" Margin="0,2,0,0" TextWrapping="Wrap" />
+                                        </StackPanel>
+                                        <ComboBox x:Name="MonitorModeComboBox"
+                                                  Grid.Column="1"
+                                                  Width="190"
+                                                  VerticalAlignment="Center"
+                                                  Style="{StaticResource MonochromeComboBoxStyle}"
+                                                  SelectionChanged="MonitorModeComboBox_SelectionChanged">
+                                            <ComboBoxItem Tag="multiple" Content="Multiple monitors" />
+                                            <ComboBoxItem Tag="single" Content="Single monitor" />
+                                            <ComboBoxItem Tag="mouse" Content="Where mouse is" />
+                                        </ComboBox>
+                                    </Grid>
+
+                                    <!-- Multiple monitors configuration group -->
+                                    <StackPanel x:Name="MultiMonitorGroupPanel" Visibility="Collapsed" Margin="0,14,0,0">
+                                        <Border Height="1" Background="#FF27272A" Margin="0,0,0,14" />
+                                        <TextBlock Text="Default monitor" FontWeight="SemiBold" FontSize="12" Foreground="#FFFFFFFF" />
+                                        <TextBlock Text="Priority order for the fallback screen. FuncOverlay tints every screen, and if the top monitor is disconnected it automatically switches to the next one until reconnected."
+                                                   FontSize="11" Foreground="#FFA1A1AA" Margin="0,2,0,10" TextWrapping="Wrap" />
+                                        <StackPanel x:Name="DefaultMonitorListPanel" />
+                                        <TextBlock Text="Tip: you set up screens for each plugin in it's settings"
+                                                   FontSize="11" FontStyle="Italic" Foreground="#FFD4D4D8" Margin="0,10,0,0" TextWrapping="Wrap" />
+                                    </StackPanel>
+
+                                    <!-- Single monitor configuration group -->
+                                    <StackPanel x:Name="SingleMonitorGroupPanel" Visibility="Collapsed" Margin="0,14,0,0">
+                                        <Border Height="1" Background="#FF27272A" Margin="0,0,0,14" />
+                                        <TextBlock Text="Reorder displays from top (main) to bottom fallback. Only the first connected monitor is tinted and shows plugins."
+                                                   FontSize="11" Foreground="#FFA1A1AA" Margin="0,0,0,10" TextWrapping="Wrap" />
+                                        <StackPanel x:Name="SingleMonitorListPanel" />
+                                    </StackPanel>
+
+                                    <!-- Where mouse is hint -->
+                                    <StackPanel x:Name="MouseMonitorHintPanel" Visibility="Collapsed" Margin="0,14,0,0">
+                                        <Border Height="1" Background="#FF27272A" Margin="0,0,0,14" />
+                                        <TextBlock Text="FuncOverlay opens and tints only the display containing your mouse cursor at the moment it is activated."
+                                                   FontSize="11" Foreground="#FFA1A1AA" TextWrapping="Wrap" />
+                                    </StackPanel>
+                                </StackPanel>
+                            </Border>
+
+                            <!-- =============================================================== -->
+                            <!-- 3. PLUGINS SECTION                                              -->
                             <!-- =============================================================== -->
                             <Border Background="#CC18181B" BorderBrush="#FF27272A" BorderThickness="1" CornerRadius="12" Padding="20">
                                 <StackPanel>

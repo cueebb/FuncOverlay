@@ -13,12 +13,18 @@ namespace FuncOverlay.Core
         public string HotkeyDisplay { get; set; } = "Alt + Space";
         public uint HotkeyModifiers { get; set; } = 0x0001; // MOD_ALT
         public uint HotkeyVk { get; set; } = 0x20;          // VK_SPACE
+        public string MonitorMode { get; set; } = "single"; // "multiple" | "single" | "mouse"
+        public System.Collections.Generic.List<string> DefaultMonitorOrder { get; set; } = new System.Collections.Generic.List<string>();
+        public System.Collections.Generic.List<string> SingleMonitorOrder { get; set; } = new System.Collections.Generic.List<string>();
+        public System.Collections.Generic.Dictionary<string, string> MonitorFriendlyNames { get; set; } =
+            new System.Collections.Generic.Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
     }
 
     public static class AppSettingsManager
     {
         private const string RunRegistryKeyPath = @"Software\Microsoft\Windows\CurrentVersion\Run";
         private const string StartupAppName = "FuncOverlay";
+        public const string MinimizeOnStartupArg = "--minimize-on-startup";
         private static readonly object _ioLock = new object();
 
         private static string AppDataDirectory =>
@@ -29,6 +35,16 @@ namespace FuncOverlay.Core
 
         private static string LegacySettingsFilePath =>
             Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "settings.json");
+
+        public static string NormalizeMonitorMode(string? raw)
+        {
+            return (raw ?? string.Empty).Trim().ToLowerInvariant() switch
+            {
+                "multiple" or "multiple monitors" or "multi" => "multiple",
+                "mouse" or "where mouse is" or "cursor" => "mouse",
+                _ => "single"
+            };
+        }
 
         public static AppSettingsData Load()
         {
@@ -63,6 +79,12 @@ namespace FuncOverlay.Core
                                 data.HotkeyModifiers = 0x0001;
                                 data.HotkeyVk = 0x20;
                             }
+                            data.MonitorMode = NormalizeMonitorMode(data.MonitorMode);
+                            data.DefaultMonitorOrder ??= new System.Collections.Generic.List<string>();
+                            data.SingleMonitorOrder ??= new System.Collections.Generic.List<string>();
+                            data.MonitorFriendlyNames = data.MonitorFriendlyNames != null
+                                ? new System.Collections.Generic.Dictionary<string, string>(data.MonitorFriendlyNames, StringComparer.OrdinalIgnoreCase)
+                                : new System.Collections.Generic.Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
                             return data;
                         }
                     }
@@ -86,6 +108,7 @@ namespace FuncOverlay.Core
                         Directory.CreateDirectory(AppDataDirectory);
                     }
 
+                    data.MonitorMode = NormalizeMonitorMode(data.MonitorMode);
                     string json = JsonSerializer.Serialize(data, new JsonSerializerOptions { WriteIndented = true });
                     string tempPath = SettingsFilePath + ".tmp";
                     File.WriteAllText(tempPath, json);
@@ -104,7 +127,17 @@ namespace FuncOverlay.Core
             {
                 using RegistryKey? key = Registry.CurrentUser.OpenSubKey(RunRegistryKeyPath, writable: false);
                 object? val = key?.GetValue(StartupAppName);
-                return val != null && !string.IsNullOrWhiteSpace(val.ToString());
+                string? raw = val?.ToString();
+                if (!string.IsNullOrWhiteSpace(raw))
+                {
+                    // Ensure existing startup entries automatically gain --minimize-on-startup
+                    if (raw.IndexOf(MinimizeOnStartupArg, StringComparison.OrdinalIgnoreCase) < 0)
+                    {
+                        SetRunOnStartup(true);
+                    }
+                    return true;
+                }
+                return false;
             }
             catch (Exception ex)
             {
@@ -129,7 +162,7 @@ namespace FuncOverlay.Core
                     {
                         exePath = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "FuncOverlay.exe");
                     }
-                    key.SetValue(StartupAppName, $"\"{exePath}\"");
+                    key.SetValue(StartupAppName, $"\"{exePath}\" {MinimizeOnStartupArg}");
                 }
                 else
                 {

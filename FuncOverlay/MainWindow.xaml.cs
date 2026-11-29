@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Diagnostics;
 using System.IO;
 using System.Runtime.InteropServices;
 using System.Windows;
@@ -12,6 +13,7 @@ using System.Windows.Media.Animation;
 using System.Windows.Media.Imaging;
 using System.Windows.Shapes;
 using System.Windows.Threading;
+using Microsoft.Win32;
 using FuncOverlay.Core;
 using FuncOverlay.Tray;
 
@@ -26,14 +28,48 @@ namespace FuncOverlay
     public partial class MainWindow : Window
     {
         private const int HOTKEY_ID = 9000;
+        private const int WH_KEYBOARD_LL = 13;
+        private const int WM_KEYDOWN = 0x0100;
+        private const int WM_KEYUP = 0x0101;
+        private const int WM_SYSKEYDOWN = 0x0104;
+        private const int WM_SYSKEYUP = 0x0105;
+        private const int VK_MEDIA_NEXT_TRACK = 0xB0;
+        private const int VK_MEDIA_PREV_TRACK = 0xB1;
+        private const int VK_MEDIA_STOP = 0xB2;
+        private const int VK_MEDIA_PLAY_PAUSE = 0xB3;
+
         private uint _currentModifiers = 0x0001; // MOD_ALT
         private uint _currentVk = 0x20;          // VK_SPACE
+
+        private delegate IntPtr LowLevelKeyboardProc(int nCode, IntPtr wParam, IntPtr lParam);
+
+        [StructLayout(LayoutKind.Sequential)]
+        private struct KBDLLHOOKSTRUCT
+        {
+            public uint vkCode;
+            public uint scanCode;
+            public uint flags;
+            public uint time;
+            public UIntPtr dwExtraInfo;
+        }
 
         [DllImport("user32.dll")]
         private static extern bool RegisterHotKey(IntPtr hWnd, int id, uint fsModifiers, uint vk);
 
         [DllImport("user32.dll")]
         private static extern bool UnregisterHotKey(IntPtr hWnd, int id);
+
+        [DllImport("user32.dll", SetLastError = true)]
+        private static extern IntPtr SetWindowsHookEx(int idHook, LowLevelKeyboardProc lpfn, IntPtr hMod, uint dwThreadId);
+
+        [DllImport("user32.dll", SetLastError = true)]
+        private static extern bool UnhookWindowsHookEx(IntPtr hhk);
+
+        [DllImport("user32.dll")]
+        private static extern IntPtr CallNextHookEx(IntPtr hhk, int nCode, IntPtr wParam, IntPtr lParam);
+
+        [DllImport("kernel32.dll", CharSet = CharSet.Unicode)]
+        private static extern IntPtr GetModuleHandle(string? lpModuleName);
 
         private readonly PluginManager _pluginManager;
         private readonly PluginIntentRouter _intentRouter;
@@ -52,20 +88,33 @@ namespace FuncOverlay
             new Dictionary<string, TextBox>(StringComparer.OrdinalIgnoreCase);
         private readonly Dictionary<string, MediaControllerViewHolder> _mediaViews =
             new Dictionary<string, MediaControllerViewHolder>(StringComparer.OrdinalIgnoreCase);
+        private readonly List<MonitorOverlayWindow> _secondaryWindows = new List<MonitorOverlayWindow>();
+        private readonly Dictionary<string, Canvas> _monitorCanvases =
+            new Dictionary<string, Canvas>(StringComparer.OrdinalIgnoreCase);
+        private readonly Dictionary<string, Canvas> _pluginCanvasMap =
+            new Dictionary<string, Canvas>(StringComparer.OrdinalIgnoreCase);
 
         private TrayIconManager? _trayManager;
         private bool _isOverlayVisible = true;
         private IntPtr _windowHandle;
+        private IntPtr _keyboardHookId;
+        private LowLevelKeyboardProc? _keyboardHookProc;
         private SettingsWindow? _settingsWindow;
         private string? _draggingPluginId;
+        private MonitorDescriptor? _mainMonitor;
 
         public bool IsOverlayVisible => _isOverlayVisible;
         public int FadeDurationMs { get; set; } = 250;
         public double OverlayOpacity { get; set; } = 0.40;
         public string HotkeyDisplayString { get; set; } = "Alt + Space";
         public string PathHintText { get; set; } = "{FuncOverlay_folder}/plugins/{plugin_folder}";
+        public string MonitorMode { get; set; } = "single";
+        public List<string> DefaultMonitorOrder { get; set; } = new List<string>();
+        public List<string> SingleMonitorOrder { get; set; } = new List<string>();
+        public Dictionary<string, string> MonitorFriendlyNames { get; set; } =
+            new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
 
-        public MainWindow(PluginManager pluginManager)
+        public MainWindow(PluginManager pluginManager, bool startMinimized = false)
         {
             _pluginManager = pluginManager;
             _intentRouter = new PluginIntentRouter(_pluginManager, this);
@@ -89,12 +138,33 @@ namespace FuncOverlay
             HotkeyDisplayString = saved.HotkeyDisplay;
             _currentModifiers = saved.HotkeyModifiers;
             _currentVk = saved.HotkeyVk != 0 ? saved.HotkeyVk : 0x20u;
+            MonitorMode = AppSettingsManager.NormalizeMonitorMode(saved.MonitorMode);
+            DefaultMonitorOrder = new List<string>(saved.DefaultMonitorOrder);
+            SingleMonitorOrder = new List<string>(saved.SingleMonitorOrder);
+            MonitorFriendlyNames = new Dictionary<string, string>(saved.MonitorFriendlyNames, StringComparer.OrdinalIgnoreCase);
+
+            _isOverlayVisible = !startMinimized;
 
             InitializeComponent();
             DataContext = this;
             PluginsCanvas.SizeChanged += (s, e) => RepositionAllWidgets();
+
+            this.AddHandler(UIElement.PreviewMouseDownEvent, new MouseButtonEventHandler(OnOverlaySurfacePreviewMouseDown), handledEventsToo: true);
+            this.Deactivated += (s, e) => CloseAllMediaPopups();
+            SystemEvents.DisplaySettingsChanged += OnDisplaySettingsChanged;
+
+            SyncMonitorListsWithSystem(saveIfChanged: true);
             RefreshBackdropTint();
             ReloadOverlayContent();
+
+            if (startMinimized)
+            {
+                this.Opacity = 1.0;
+                OverlayRootGrid.Opacity = 0;
+                this.Topmost = false;
+                this.Visibility = Visibility.Collapsed;
+                new WindowInteropHelper(this).EnsureHandle();
+            }
         }
 
         public void SetTrayManager(TrayIconManager trayManager)
@@ -111,14 +181,124 @@ namespace FuncOverlay
             HwndSource source = HwndSource.FromHwnd(_windowHandle);
             source.AddHook(HwndHook);
 
-            // Start active plugins ONLY while overlay is open
+            InstallKeyboardHook();
+
+            if (_mainMonitor != null)
+            {
+                MonitorManager.PositionWindowToMonitor(this, _mainMonitor, setTopmost: _isOverlayVisible);
+            }
+
+            // Start active plugins & fade in ONLY when not launched with --minimize-on-startup
             if (_isOverlayVisible)
             {
                 _pluginHostService.StartAllForOpenOverlay(_pluginManager.LoadedPluginFolders);
+                AnimateOpacity(1.0);
+            }
+        }
+
+        private void InstallKeyboardHook()
+        {
+            if (_keyboardHookId != IntPtr.Zero) return;
+            _keyboardHookProc = KeyboardHookCallback;
+            using Process curProc = Process.GetCurrentProcess();
+            using ProcessModule? curMod = curProc.MainModule;
+            IntPtr hMod = curMod != null ? GetModuleHandle(curMod.ModuleName) : IntPtr.Zero;
+            _keyboardHookId = SetWindowsHookEx(WH_KEYBOARD_LL, _keyboardHookProc, hMod, 0);
+        }
+
+        private IntPtr KeyboardHookCallback(int nCode, IntPtr wParam, IntPtr lParam)
+        {
+            if (nCode >= 0 && _mediaSessionService.ShouldInterceptHardwareMediaKeys)
+            {
+                int msg = wParam.ToInt32();
+                bool isKeyDown = msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN;
+                bool isKeyUp = msg == WM_KEYUP || msg == WM_SYSKEYUP;
+
+                if (isKeyDown || isKeyUp)
+                {
+                    KBDLLHOOKSTRUCT kb = Marshal.PtrToStructure<KBDLLHOOKSTRUCT>(lParam);
+                    if (kb.dwExtraInfo != MediaSessionService.InjectedKeyExtraInfo)
+                    {
+                        string? cmd = (int)kb.vkCode switch
+                        {
+                            VK_MEDIA_PLAY_PAUSE => "play_pause",
+                            VK_MEDIA_NEXT_TRACK => "next",
+                            VK_MEDIA_PREV_TRACK => "previous",
+                            VK_MEDIA_STOP => "stop",
+                            _ => null
+                        };
+
+                        if (cmd != null)
+                        {
+                            if (isKeyDown)
+                            {
+                                ushort vk = (ushort)kb.vkCode;
+                                _ = _mediaSessionService.ControlSelectedFromHardwareKeyAsync(cmd, vk);
+                            }
+                            return new IntPtr(1);
+                        }
+                    }
+                }
+            }
+            return CallNextHookEx(_keyboardHookId, nCode, wParam, lParam);
+        }
+
+        private void OnDisplaySettingsChanged(object? sender, EventArgs e)
+        {
+            Dispatcher.BeginInvoke(DispatcherPriority.Background, new Action(() =>
+            {
+                SyncMonitorListsWithSystem(saveIfChanged: true);
+                ReloadOverlayContent();
+                SyncSettingsWindowIfOpen();
+            }));
+        }
+
+        public List<MonitorDescriptor> SyncMonitorListsWithSystem(bool saveIfChanged = false)
+        {
+            var connected = MonitorManager.GetConnectedMonitors();
+            DefaultMonitorOrder = MonitorManager.SyncOrder(DefaultMonitorOrder, connected, MonitorFriendlyNames);
+            SingleMonitorOrder = MonitorManager.SyncOrder(SingleMonitorOrder, connected, MonitorFriendlyNames);
+
+            foreach (var folder in _pluginManager.LoadedPluginFolders)
+            {
+                if (folder.Metadata.position != null && folder.Metadata.position.monitors != null && folder.Metadata.position.monitors.Count > 0)
+                {
+                    folder.Metadata.position.monitors = MonitorManager.SyncOrder(
+                        folder.Metadata.position.monitors,
+                        connected,
+                        MonitorFriendlyNames);
+                }
             }
 
-            // Initially fade in overlay
-            AnimateOpacity(1.0);
+            if (saveIfChanged)
+            {
+                SaveSettings();
+            }
+            return connected;
+        }
+
+        private void CloseAllMediaPopups(MediaControllerViewHolder? except = null)
+        {
+            foreach (var mv in _mediaViews.Values)
+            {
+                if (!ReferenceEquals(mv, except))
+                {
+                    mv.CloseSourcePopup();
+                }
+            }
+        }
+
+        private void OnOverlaySurfacePreviewMouseDown(object? sender, MouseButtonEventArgs e)
+        {
+            var orig = e.OriginalSource as DependencyObject;
+            foreach (var mv in _mediaViews.Values)
+            {
+                if (mv.IsClickInsideSourceButton(orig))
+                {
+                    return;
+                }
+            }
+            CloseAllMediaPopups();
         }
 
         private IntPtr HwndHook(IntPtr hwnd, int msg, IntPtr wParam, IntPtr lParam, ref bool handled)
@@ -150,10 +330,28 @@ namespace FuncOverlay
             }
         }
 
+        private void NoPluginsGithubLink_MouseLeftButtonDown(object sender, MouseButtonEventArgs e)
+        {
+            e.Handled = true;
+            try
+            {
+                Process.Start(new ProcessStartInfo
+                {
+                    FileName = "https://github.com/cueebb/funcoverlay/releases/latest",
+                    UseShellExecute = true
+                });
+            }
+            catch { }
+        }
+
         public void RefreshBackdropTint()
         {
             byte alphaByte = (byte)Math.Clamp(OverlayOpacity * 255, 1, 255);
             BackdropTint.Background = new SolidColorBrush(MediaColor.FromArgb(alphaByte, 0, 0, 0));
+            foreach (var sec in _secondaryWindows)
+            {
+                sec.RefreshBackdropTint(OverlayOpacity);
+            }
         }
 
         public void ShowOverlayWithAnimation()
@@ -164,9 +362,35 @@ namespace FuncOverlay
                 this.Activate();
                 return;
             }
+
             _isOverlayVisible = true;
+            var connected = SyncMonitorListsWithSystem(saveIfChanged: false);
+            bool secondaryTopologyChanged = ApplyMonitorWindowLayout(connected, isActivation: true);
+
+            if (!this.IsVisible)
+            {
+                this.Show();
+            }
             this.Visibility = Visibility.Visible;
             this.Topmost = true;
+            if (_mainMonitor != null)
+            {
+                MonitorManager.PositionWindowToMonitor(this, _mainMonitor, setTopmost: true);
+            }
+
+            if (secondaryTopologyChanged)
+            {
+                RebuildPluginWidgetsForCurrentCanvases(connected);
+            }
+
+            foreach (var sec in _secondaryWindows)
+            {
+                sec.ShowWithFade(OverlayOpacity, FadeDurationMs);
+            }
+
+            RepositionAllWidgets();
+            Dispatcher.BeginInvoke(DispatcherPriority.Loaded, new Action(RepositionAllWidgets));
+
             _pluginHostService.StartAllForOpenOverlay(_pluginManager.LoadedPluginFolders);
             AnimateOpacity(1.0);
             this.Activate();
@@ -177,21 +401,29 @@ namespace FuncOverlay
             if (!_isOverlayVisible) return;
             _isOverlayVisible = false;
             _mediaSessionService.Stop();
-            foreach (var mv in _mediaViews.Values) mv.CloseSourcePopup();
+            CloseAllMediaPopups();
             _pluginHostService.StopAllOnOverlayClosed();
             AnimateOpacity(0.0);
+            foreach (var sec in _secondaryWindows)
+            {
+                sec.HideWithFade(FadeDurationMs, () => !_isOverlayVisible);
+            }
         }
 
         public void HideOverlayImmediately()
         {
             _isOverlayVisible = false;
             _mediaSessionService.Stop();
-            foreach (var mv in _mediaViews.Values) mv.CloseSourcePopup();
+            CloseAllMediaPopups();
             _pluginHostService.StopAllOnOverlayClosed();
             OverlayRootGrid.BeginAnimation(UIElement.OpacityProperty, null);
             OverlayRootGrid.Opacity = 0;
             this.Topmost = false;
             this.Visibility = Visibility.Collapsed;
+            foreach (var sec in _secondaryWindows)
+            {
+                sec.HideImmediately();
+            }
         }
 
         public void StartMediaMonitoring()
@@ -276,7 +508,11 @@ namespace FuncOverlay
                 OverlayOpacity = this.OverlayOpacity,
                 HotkeyDisplay = this.HotkeyDisplayString,
                 HotkeyModifiers = _currentModifiers,
-                HotkeyVk = _currentVk
+                HotkeyVk = _currentVk,
+                MonitorMode = AppSettingsManager.NormalizeMonitorMode(this.MonitorMode),
+                DefaultMonitorOrder = new List<string>(this.DefaultMonitorOrder),
+                SingleMonitorOrder = new List<string>(this.SingleMonitorOrder),
+                MonitorFriendlyNames = new Dictionary<string, string>(this.MonitorFriendlyNames, StringComparer.OrdinalIgnoreCase)
             });
         }
 
@@ -323,7 +559,147 @@ namespace FuncOverlay
             SaveSettings();
         }
 
+        private void ClearSecondaryWindows()
+        {
+            foreach (var sec in _secondaryWindows)
+            {
+                try { sec.Close(); } catch { }
+            }
+            _secondaryWindows.Clear();
+        }
+
+        private bool ApplyMonitorWindowLayout(List<MonitorDescriptor> connected, bool isActivation)
+        {
+            _monitorCanvases.Clear();
+
+            if (connected.Count == 0)
+            {
+                bool hadSec = _secondaryWindows.Count > 0;
+                ClearSecondaryWindows();
+                return hadSec;
+            }
+
+            string mode = AppSettingsManager.NormalizeMonitorMode(MonitorMode);
+            MonitorDescriptor mainMonitor;
+
+            if (mode == "mouse")
+            {
+                mainMonitor = (isActivation || _mainMonitor == null)
+                    ? (MonitorManager.GetMonitorAtCursor(connected) ?? connected[0])
+                    : (connected.Find(m => string.Equals(m.Id, _mainMonitor.Id, StringComparison.OrdinalIgnoreCase)) ?? connected[0]);
+            }
+            else if (mode == "multiple")
+            {
+                mainMonitor = MonitorManager.ResolveTargetMonitor(DefaultMonitorOrder, connected) ?? connected[0];
+            }
+            else
+            {
+                mainMonitor = MonitorManager.ResolveTargetMonitor(SingleMonitorOrder, connected) ?? connected[0];
+            }
+
+            _mainMonitor = mainMonitor;
+            _monitorCanvases[mainMonitor.Id] = PluginsCanvas;
+
+            if (PresentationSource.FromVisual(this) != null)
+            {
+                MonitorManager.PositionWindowToMonitor(this, mainMonitor, setTopmost: _isOverlayVisible);
+            }
+
+            if (mode == "multiple")
+            {
+                var secondaryMons = new List<MonitorDescriptor>();
+                foreach (var mon in connected)
+                {
+                    if (!string.Equals(mon.Id, mainMonitor.Id, StringComparison.OrdinalIgnoreCase))
+                    {
+                        secondaryMons.Add(mon);
+                    }
+                }
+
+                // Check whether existing secondary windows already match the exact monitor topology
+                bool canReuse = isActivation && _secondaryWindows.Count == secondaryMons.Count;
+                if (canReuse)
+                {
+                    foreach (var mon in secondaryMons)
+                    {
+                        var existingWin = _secondaryWindows.Find(w =>
+                            string.Equals(w.Monitor.Id, mon.Id, StringComparison.OrdinalIgnoreCase));
+                        if (existingWin == null)
+                        {
+                            canReuse = false;
+                            break;
+                        }
+                    }
+                }
+
+                if (canReuse)
+                {
+                    foreach (var mon in secondaryMons)
+                    {
+                        var existingWin = _secondaryWindows.Find(w =>
+                            string.Equals(w.Monitor.Id, mon.Id, StringComparison.OrdinalIgnoreCase))!;
+                        existingWin.SyncBounds(mon, setTopmost: _isOverlayVisible);
+                        _monitorCanvases[mon.Id] = existingWin.PluginsCanvas;
+                    }
+                    return false;
+                }
+
+                // Rebuild secondary monitor overlay windows cleanly
+                ClearSecondaryWindows();
+                foreach (var mon in secondaryMons)
+                {
+                    var sec = new MonitorOverlayWindow(mon, OverlayOpacity);
+                    sec.BackdropClicked += () =>
+                    {
+                        if (_isOverlayVisible) HideOverlayWithAnimation();
+                    };
+                    sec.BackdropRightClicked += () =>
+                    {
+                        if (_isOverlayVisible) _trayManager?.ShowTrayMenuAtCursor(IsOverlayVisible, HotkeyDisplayString);
+                    };
+                    sec.SurfacePreviewMouseDown += OnOverlaySurfacePreviewMouseDown;
+                    sec.CanvasSizeUpdated += () => RepositionAllWidgets();
+
+                    _secondaryWindows.Add(sec);
+                    _monitorCanvases[mon.Id] = sec.PluginsCanvas;
+
+                    if (_isOverlayVisible)
+                    {
+                        sec.Show();
+                        sec.SyncBounds(mon, setTopmost: true);
+                        if (!isActivation)
+                        {
+                            sec.OverlayRootGrid.Opacity = 1.0;
+                        }
+                    }
+                    else
+                    {
+                        sec.Visibility = Visibility.Collapsed;
+                    }
+                }
+                return true;
+            }
+            else
+            {
+                bool hadSec = _secondaryWindows.Count > 0;
+                ClearSecondaryWindows();
+                return hadSec;
+            }
+        }
+
         public void ReloadOverlayContent()
+        {
+            var connected = SyncMonitorListsWithSystem(saveIfChanged: false);
+            ApplyMonitorWindowLayout(connected, isActivation: false);
+            RebuildPluginWidgetsForCurrentCanvases(connected);
+
+            if (_isOverlayVisible)
+            {
+                _pluginHostService.StartAllForOpenOverlay(_pluginManager.LoadedPluginFolders);
+            }
+        }
+
+        private void RebuildPluginWidgetsForCurrentCanvases(List<MonitorDescriptor> connected)
         {
             _mediaSessionService.Stop();
             _pluginHostService.StopAllOnOverlayClosed();
@@ -331,10 +707,16 @@ namespace FuncOverlay
             _pluginCards.Clear();
             _pluginTitleBars.Clear();
             _searchInputBoxes.Clear();
-            foreach (var mv in _mediaViews.Values) mv.CloseSourcePopup();
+            _pluginCanvasMap.Clear();
+            CloseAllMediaPopups();
             _mediaViews.Clear();
             _draggingPluginId = null;
+
             PluginsCanvas.Children.Clear();
+            foreach (var sec in _secondaryWindows)
+            {
+                sec.PluginsCanvas.Children.Clear();
+            }
 
             if (_pluginManager.LoadedPluginFolders.Count == 0)
             {
@@ -346,34 +728,62 @@ namespace FuncOverlay
             NoPluginsCenterBorder.Visibility = Visibility.Collapsed;
             PluginsCanvas.Visibility = Visibility.Visible;
 
+            bool isMultiple = string.Equals(AppSettingsManager.NormalizeMonitorMode(MonitorMode), "multiple", StringComparison.OrdinalIgnoreCase);
+
             foreach (var folder in _pluginManager.LoadedPluginFolders)
             {
                 if (!folder.Metadata.enabled) continue;
 
-                Border widgetCard = CreateOverlayPluginWidget(folder);
+                Canvas targetCanvas = PluginsCanvas;
+                if (isMultiple && connected.Count > 0)
+                {
+                    var targetMon = MonitorManager.ResolveTargetMonitor(
+                        folder.Metadata.position?.monitors,
+                        connected,
+                        DefaultMonitorOrder);
+                    if (targetMon != null && _monitorCanvases.TryGetValue(targetMon.Id, out var matchedCanvas))
+                    {
+                        targetCanvas = matchedCanvas;
+                    }
+                }
+
+                Border widgetCard = CreateOverlayPluginWidget(folder, targetCanvas);
                 _pluginCards[folder.Metadata.id] = (folder, widgetCard);
-                PluginsCanvas.Children.Add(widgetCard);
+                _pluginCanvasMap[folder.Metadata.id] = targetCanvas;
+                targetCanvas.Children.Add(widgetCard);
                 widgetCard.Measure(new System.Windows.Size(double.PositiveInfinity, double.PositiveInfinity));
             }
 
             RepositionAllWidgets();
             Dispatcher.BeginInvoke(DispatcherPriority.Loaded, new Action(RepositionAllWidgets));
-
-            if (_isOverlayVisible)
-            {
-                _pluginHostService.StartAllForOpenOverlay(_pluginManager.LoadedPluginFolders);
-            }
         }
 
-        private (double Width, double Height) GetCanvasSize()
+        private (double Width, double Height) GetCanvasSize(Canvas? targetCanvas = null)
         {
-            double w = PluginsCanvas.ActualWidth > 0
-                ? PluginsCanvas.ActualWidth
-                : (this.ActualWidth > 0 ? this.ActualWidth : SystemParameters.PrimaryScreenWidth);
-            double h = PluginsCanvas.ActualHeight > 0
-                ? PluginsCanvas.ActualHeight
-                : (this.ActualHeight > 0 ? this.ActualHeight : SystemParameters.PrimaryScreenHeight);
-            return (w, h);
+            Canvas canvas = targetCanvas ?? PluginsCanvas;
+            if (canvas.ActualWidth > 0 && canvas.ActualHeight > 0)
+            {
+                return (canvas.ActualWidth, canvas.ActualHeight);
+            }
+
+            if (ReferenceEquals(canvas, PluginsCanvas))
+            {
+                double w = this.ActualWidth > 0 ? this.ActualWidth : SystemParameters.PrimaryScreenWidth;
+                double h = this.ActualHeight > 0 ? this.ActualHeight : SystemParameters.PrimaryScreenHeight;
+                return (w, h);
+            }
+
+            foreach (var sec in _secondaryWindows)
+            {
+                if (ReferenceEquals(canvas, sec.PluginsCanvas))
+                {
+                    double w = sec.ActualWidth > 0 ? sec.ActualWidth : sec.Monitor.Bounds.Width;
+                    double h = sec.ActualHeight > 0 ? sec.ActualHeight : sec.Monitor.Bounds.Height;
+                    return (w, h);
+                }
+            }
+
+            return (SystemParameters.PrimaryScreenWidth, SystemParameters.PrimaryScreenHeight);
         }
 
         private static (double Width, double Height) GetCardSize(PluginFolderItem folder, Border card)
@@ -448,7 +858,8 @@ namespace FuncOverlay
                 return dragBounds;
             }
 
-            var (canvasW, canvasH) = GetCanvasSize();
+            Canvas pluginCanvas = _pluginCanvasMap.TryGetValue(pluginId, out Canvas? c) ? c : PluginsCanvas;
+            var (canvasW, canvasH) = GetCanvasSize(pluginCanvas);
             PluginPosition pos = folder.Metadata.position ?? new PluginPosition();
             string wAnchor = PluginManager.NormalizeAnchor(pos.anchor);
             string targetId = (pos.anchorTarget ?? "screen").Trim();
@@ -458,7 +869,8 @@ namespace FuncOverlay
                 !string.Equals(targetId, "screen", StringComparison.OrdinalIgnoreCase) &&
                 !string.Equals(targetId, pluginId, StringComparison.OrdinalIgnoreCase) &&
                 _pluginCards.ContainsKey(targetId) &&
-                !visiting.Contains(targetId))
+                !visiting.Contains(targetId) &&
+                (!_pluginCanvasMap.TryGetValue(targetId, out Canvas? targetCanvas) || ReferenceEquals(targetCanvas, pluginCanvas)))
             {
                 visiting.Add(pluginId);
                 var targetBounds = ResolveWidgetBounds(targetId, resolved, visiting);
@@ -536,7 +948,8 @@ namespace FuncOverlay
 
             var (folder, card) = entry;
             var (w, h) = GetCardSize(folder, card);
-            var (canvasW, canvasH) = GetCanvasSize();
+            Canvas pluginCanvas = _pluginCanvasMap.TryGetValue(pluginId, out Canvas? c) ? c : PluginsCanvas;
+            var (canvasW, canvasH) = GetCanvasSize(pluginCanvas);
 
             PluginPosition pos = folder.Metadata.position ?? new PluginPosition();
             string wAnchor = PluginManager.NormalizeAnchor(pos.anchor);
@@ -546,7 +959,8 @@ namespace FuncOverlay
             if (!string.IsNullOrEmpty(targetId) &&
                 !string.Equals(targetId, "screen", StringComparison.OrdinalIgnoreCase) &&
                 !string.Equals(targetId, pluginId, StringComparison.OrdinalIgnoreCase) &&
-                _pluginCards.TryGetValue(targetId, out var targetEntry))
+                _pluginCards.TryGetValue(targetId, out var targetEntry) &&
+                (!_pluginCanvasMap.TryGetValue(targetId, out Canvas? targetCanvas) || ReferenceEquals(targetCanvas, pluginCanvas)))
             {
                 double tL = Canvas.GetLeft(targetEntry.Card);
                 double tT = Canvas.GetTop(targetEntry.Card);
@@ -600,7 +1014,7 @@ namespace FuncOverlay
             }
         }
 
-        private Border CreateOverlayPluginWidget(PluginFolderItem folder)
+        private Border CreateOverlayPluginWidget(PluginFolderItem folder, Canvas hostCanvas)
         {
             PluginMetadata plugin = folder.Metadata;
             bool isObsShortcuts = string.Equals(plugin.widgetType, "obs_shortcuts", StringComparison.OrdinalIgnoreCase) ||
@@ -702,7 +1116,7 @@ namespace FuncOverlay
                 }
                 isDragging = true;
                 _draggingPluginId = plugin.id;
-                System.Windows.Point mousePos = e.GetPosition(PluginsCanvas);
+                System.Windows.Point mousePos = e.GetPosition(hostCanvas);
                 double curLeft = Canvas.GetLeft(card);
                 double curTop = Canvas.GetTop(card);
                 if (double.IsNaN(curLeft)) curLeft = 0;
@@ -714,8 +1128,8 @@ namespace FuncOverlay
             titleBar.MouseMove += (s, e) =>
             {
                 if (!isDragging || folder.Metadata.locked) return;
-                System.Windows.Point mousePos = e.GetPosition(PluginsCanvas);
-                var (canvasW, canvasH) = GetCanvasSize();
+                System.Windows.Point mousePos = e.GetPosition(hostCanvas);
+                var (canvasW, canvasH) = GetCanvasSize(hostCanvas);
                 double cardHeight = card.ActualHeight > 0 ? card.ActualHeight : 100;
                 double nx = Math.Max(8, Math.Min(Math.Max(8, canvasW - card.Width - 8), mousePos.X - dragOffset.X));
                 double ny = Math.Max(8, Math.Min(Math.Max(8, canvasH - cardHeight - 8), mousePos.Y - dragOffset.Y));
@@ -1935,6 +2349,13 @@ namespace FuncOverlay
 
         protected override void OnClosed(EventArgs e)
         {
+            SystemEvents.DisplaySettingsChanged -= OnDisplaySettingsChanged;
+            if (_keyboardHookId != IntPtr.Zero)
+            {
+                UnhookWindowsHookEx(_keyboardHookId);
+                _keyboardHookId = IntPtr.Zero;
+            }
+            ClearSecondaryWindows();
             _mediaSessionService.Dispose();
             _pluginHostService.Dispose();
             if (_windowHandle != IntPtr.Zero)
@@ -1979,9 +2400,20 @@ namespace FuncOverlay
             private bool _isPlayingState;
             private bool _isDraggingSeek;
             private double _dragFraction;
-            private DateTime _sourcePopupClosedAtUtc = DateTime.MinValue;
 
             public UIElement RootElement => _rootGrid;
+
+            public bool IsClickInsideSourceButton(DependencyObject? dep)
+            {
+                while (dep != null)
+                {
+                    if (ReferenceEquals(dep, _sourceButton)) return true;
+                    dep = dep is Visual || dep is System.Windows.Media.Media3D.Visual3D
+                        ? VisualTreeHelper.GetParent(dep)
+                        : LogicalTreeHelper.GetParent(dep);
+                }
+                return false;
+            }
 
             public MediaControllerViewHolder(MainWindow owner, string pluginId, PluginMediaPayload? config)
             {
@@ -2103,19 +2535,21 @@ namespace FuncOverlay
                     HorizontalOffset = -168,
                     VerticalOffset = 4,
                     AllowsTransparency = true,
-                    StaysOpen = false
+                    StaysOpen = true
                 };
-                _sourcePopup.Closed += (s, e) => _sourcePopupClosedAtUtc = DateTime.UtcNow;
 
                 _sourceButton.MouseLeftButtonDown += (s, e) =>
                 {
-                    if ((DateTime.UtcNow - _sourcePopupClosedAtUtc).TotalMilliseconds < 180)
+                    if (_sourcePopup.IsOpen)
                     {
-                        e.Handled = true;
-                        return;
+                        _sourcePopup.IsOpen = false;
                     }
-                    RebuildSourcePopupItems();
-                    _sourcePopup.IsOpen = !_sourcePopup.IsOpen;
+                    else
+                    {
+                        _owner.CloseAllMediaPopups(except: this);
+                        RebuildSourcePopupItems();
+                        _sourcePopup.IsOpen = true;
+                    }
                     e.Handled = true;
                 };
 

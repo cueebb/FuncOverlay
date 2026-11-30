@@ -657,7 +657,7 @@ namespace FuncOverlay
                     {
                         if (_isOverlayVisible) _trayManager?.ShowTrayMenuAtCursor(IsOverlayVisible, HotkeyDisplayString);
                     };
-                    sec.SurfacePreviewMouseDown += OnOverlaySurfacePreviewMouseDown;
+                    sec.SurfacePreviewMouseDown += e => OnOverlaySurfacePreviewMouseDown(sec, e);
                     sec.CanvasSizeUpdated += () => RepositionAllWidgets();
 
                     _secondaryWindows.Add(sec);

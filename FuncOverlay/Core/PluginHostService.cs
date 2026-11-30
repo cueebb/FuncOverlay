@@ -451,7 +451,7 @@ namespace FuncOverlay.Core
                 if (!runner.Cts.IsCancellationRequested && errLines.Count > 0)
                 {
                     LastStartupIssue = errLines[errLines.Count - 1];
-                    _dispatcher.InvokeAsync(() => PluginHostNotice?.Invoke($"{runner.Folder.Metadata.name}: {LastStartupIssue}"));
+                    _ = _dispatcher.InvokeAsync(() => PluginHostNotice?.Invoke($"{runner.Folder.Metadata.name}: {LastStartupIssue}"));
                 }
             }
             catch { }

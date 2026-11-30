@@ -159,8 +159,16 @@ namespace FuncOverlay.Core
                         HandlePluginUpdateSetting(data, caller);
                         break;
 
+                    case "plugin.update_settings":
+                        HandlePluginUpdateSettings(data, caller);
+                        break;
+
                     case "plugin.set_locked":
                         HandlePluginSetLocked(data, caller);
+                        break;
+
+                    case "plugin.set_size":
+                        HandlePluginSetSize(data, caller);
                         break;
 
                     case "plugin.move":
@@ -175,13 +183,21 @@ namespace FuncOverlay.Core
                         HandleFocusOrLaunchApp(data);
                         break;
 
+                    case "system.open_url":
+                    case "system.open_folder":
+                        HandleOpenPathOrUrl(data);
+                        break;
+
+                    case "clipboard.set_text":
+                        HandleClipboardSetText(data);
+                        break;
+
                     case "app.toast":
                         HandleToast(data);
                         break;
 
                     case "app.reload_plugins":
-                        _pluginManager.LoadAllPlugins();
-                        _mainWindow.ReloadOverlayContent();
+                        _mainWindow.ReloadOverlayContent(fullPluginRestart: true);
                         break;
 
                     case "media.subscribe":
@@ -303,7 +319,81 @@ namespace FuncOverlay.Core
 
             if (_pluginManager.UpdatePluginSetting(folderName, key, val))
             {
+                _mainWindow.NotifyPluginSettingsUpdated(folderName);
                 _mainWindow.SyncSettingsWindowIfOpen();
+            }
+        }
+
+        private void HandlePluginUpdateSettings(JsonElement? data, PluginFolderItem caller)
+        {
+            if (!data.HasValue || data.Value.ValueKind != JsonValueKind.Object) return;
+            var obj = data.Value;
+
+            string folderName = caller.FolderName;
+            if (TryGetString(obj, "folderName", out string? targetFolder) && !string.IsNullOrWhiteSpace(targetFolder))
+            {
+                folderName = targetFolder;
+            }
+
+            JsonElement settingsObj = obj.TryGetProperty("settings", out JsonElement nested) && nested.ValueKind == JsonValueKind.Object
+                ? nested
+                : obj;
+
+            var updates = new Dictionary<string, object?>(StringComparer.OrdinalIgnoreCase);
+            foreach (var prop in settingsObj.EnumerateObject())
+            {
+                if (string.Equals(prop.Name, "folderName", StringComparison.OrdinalIgnoreCase)) continue;
+                updates[prop.Name] = ConvertJsonElement(prop.Value);
+            }
+
+            if (updates.Count > 0 && _pluginManager.UpdatePluginSettings(folderName, updates))
+            {
+                _mainWindow.NotifyPluginSettingsUpdated(folderName);
+                _mainWindow.SyncSettingsWindowIfOpen();
+            }
+        }
+
+        private static object? ConvertJsonElement(JsonElement el)
+        {
+            return el.ValueKind switch
+            {
+                JsonValueKind.True => true,
+                JsonValueKind.False => false,
+                JsonValueKind.Number when el.TryGetInt32(out int i) => i,
+                JsonValueKind.Number when el.TryGetDouble(out double d) => d,
+                JsonValueKind.String => el.GetString(),
+                JsonValueKind.Null or JsonValueKind.Undefined => null,
+                _ => el.ToString()
+            };
+        }
+
+        private void HandlePluginSetSize(JsonElement? data, PluginFolderItem caller)
+        {
+            if (!data.HasValue || data.Value.ValueKind != JsonValueKind.Object) return;
+            int width = TryGetInt(data.Value, "width", out int w) ? w : caller.Metadata.size.width;
+            int height = TryGetInt(data.Value, "height", out int h) ? h : caller.Metadata.size.height;
+            if (_pluginManager.UpdatePluginSize(caller.Metadata.id, width, height))
+            {
+                _mainWindow.UpdatePluginCardWidth(caller.Metadata.id, width);
+                _mainWindow.RepositionAllWidgets();
+            }
+        }
+
+        private static void HandleOpenPathOrUrl(JsonElement? data)
+        {
+            if (!data.HasValue || data.Value.ValueKind != JsonValueKind.Object) return;
+            string? target = null;
+            if (!TryGetString(data.Value, "url", out target) && !TryGetString(data.Value, "path", out target)) return;
+            if (string.IsNullOrWhiteSpace(target)) return;
+            Process.Start(new ProcessStartInfo { FileName = target, UseShellExecute = true });
+        }
+
+        private static void HandleClipboardSetText(JsonElement? data)
+        {
+            if (!data.HasValue || data.Value.ValueKind != JsonValueKind.Object) return;
+            if (TryGetString(data.Value, "text", out string? text) && text != null)
+            {
+                try { System.Windows.Clipboard.SetText(text); } catch { }
             }
         }
 

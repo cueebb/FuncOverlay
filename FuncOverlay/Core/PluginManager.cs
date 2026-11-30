@@ -48,6 +48,7 @@ namespace FuncOverlay.Core
         public bool enabled { get; set; } = true;
         public bool locked { get; set; } = false;
         public bool minimized { get; set; } = false;
+        public bool keepAlive { get; set; } = false;
         public string widgetType { get; set; } = string.Empty;
         public List<PluginSettingDefinition>? settingsSchema { get; set; }
         public Dictionary<string, object?>? settings { get; set; }
@@ -462,44 +463,107 @@ namespace FuncOverlay.Core
             return false;
         }
 
-        public bool UpdatePluginSetting(string folderName, string settingKey, object? newValue)
+        public bool UpdatePluginSize(string pluginId, int width, int height)
         {
             try
             {
-                string metadataPath = Path.Combine(PluginsDirectory, folderName, "metadata.json");
-                if (File.Exists(metadataPath))
+                var folder = FindFolderByPluginId(pluginId);
+                if (folder == null) return false;
+
+                string metadataPath = Path.Combine(folder.FolderPath, "metadata.json");
+                if (!File.Exists(metadataPath)) return false;
+
+                string json = File.ReadAllText(metadataPath);
+                var meta = JsonSerializer.Deserialize<PluginMetadata>(json, new JsonSerializerOptions
                 {
-                    string json = File.ReadAllText(metadataPath);
-                    var meta = JsonSerializer.Deserialize<PluginMetadata>(json, new JsonSerializerOptions
-                    {
-                        PropertyNameCaseInsensitive = true
-                    });
-                    if (meta != null)
-                    {
-                        meta.settings ??= new Dictionary<string, object?>();
-                        meta.settings[settingKey] = newValue;
+                    PropertyNameCaseInsensitive = true
+                });
+                if (meta != null)
+                {
+                    meta.size ??= new PluginSize();
+                    if (width > 0) meta.size.width = width;
+                    if (height > 0) meta.size.height = height;
 
-                        if (meta.settingsSchema != null)
-                        {
-                            foreach (var def in meta.settingsSchema)
-                            {
-                                if (def.key == settingKey)
-                                {
-                                    def.value = newValue;
-                                }
-                            }
-                        }
+                    string updatedJson = JsonSerializer.Serialize(meta, new JsonSerializerOptions { WriteIndented = true });
+                    File.WriteAllText(metadataPath, updatedJson);
 
-                        string updatedJson = JsonSerializer.Serialize(meta, new JsonSerializerOptions { WriteIndented = true });
-                        File.WriteAllText(metadataPath, updatedJson);
-                        LoadAllPlugins();
-                        return true;
-                    }
+                    folder.Metadata.size ??= new PluginSize();
+                    folder.Metadata.size.width = meta.size.width;
+                    folder.Metadata.size.height = meta.size.height;
+                    return true;
                 }
             }
             catch (Exception ex)
             {
-                Debug.WriteLine($"Failed to update plugin setting: {ex.Message}");
+                Debug.WriteLine($"Failed to update plugin size: {ex.Message}");
+            }
+            return false;
+        }
+
+        public bool UpdatePluginSetting(string folderName, string settingKey, object? newValue)
+        {
+            return UpdatePluginSettings(folderName, new Dictionary<string, object?> { [settingKey] = newValue });
+        }
+
+        public bool UpdatePluginSettings(string folderNameOrId, IReadOnlyDictionary<string, object?> updates)
+        {
+            try
+            {
+                var loaded = FindFolderByPluginId(folderNameOrId);
+                string resolvedFolder = loaded?.FolderName ?? folderNameOrId;
+                string metadataPath = Path.Combine(PluginsDirectory, resolvedFolder, "metadata.json");
+                if (!File.Exists(metadataPath)) return false;
+
+                string json = File.ReadAllText(metadataPath);
+                var meta = JsonSerializer.Deserialize<PluginMetadata>(json, new JsonSerializerOptions
+                {
+                    PropertyNameCaseInsensitive = true
+                });
+                if (meta != null)
+                {
+                    meta.settings ??= new Dictionary<string, object?>();
+                    foreach (var kv in updates)
+                    {
+                        meta.settings[kv.Key] = kv.Value;
+                        if (meta.settingsSchema != null)
+                        {
+                            foreach (var def in meta.settingsSchema)
+                            {
+                                if (string.Equals(def.key, kv.Key, StringComparison.OrdinalIgnoreCase))
+                                {
+                                    def.value = kv.Value;
+                                }
+                            }
+                        }
+                    }
+
+                    string updatedJson = JsonSerializer.Serialize(meta, new JsonSerializerOptions { WriteIndented = true });
+                    File.WriteAllText(metadataPath, updatedJson);
+
+                    if (loaded != null)
+                    {
+                        loaded.Metadata.settings ??= new Dictionary<string, object?>();
+                        foreach (var kv in updates)
+                        {
+                            loaded.Metadata.settings[kv.Key] = kv.Value;
+                            if (loaded.Metadata.settingsSchema != null)
+                            {
+                                foreach (var def in loaded.Metadata.settingsSchema)
+                                {
+                                    if (string.Equals(def.key, kv.Key, StringComparison.OrdinalIgnoreCase))
+                                    {
+                                        def.value = kv.Value;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    return true;
+                }
+            }
+            catch (Exception ex)
+            {
+                Debug.WriteLine($"Failed to update plugin settings: {ex.Message}");
             }
             return false;
         }

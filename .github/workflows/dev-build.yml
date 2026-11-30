@@ -39,6 +39,23 @@ jobs:
             Remove-Item -Path "./publish/plugins" -Recurse -Force
           }
 
+      - name: Compile C# Plugins (Verification)
+        shell: pwsh
+        run: |
+          if (Test-Path "plugins") {
+            Get-ChildItem -Path "plugins" -Directory | ForEach-Object {
+              $csproj = Get-ChildItem -Path $_.FullName -Filter "*.csproj" -File | Select-Object -First 1
+              if ($csproj) {
+                $buildOut = Join-Path $env:RUNNER_TEMP "funcoverlay_dev_plugin\$($_.Name)"
+                Write-Host "Verifying build of C# plugin: $($csproj.FullName)"
+                dotnet build $csproj.FullName -c Release -o $buildOut
+                if ($LASTEXITCODE -ne 0) {
+                  throw "Failed building C# plugin $($csproj.FullName)"
+                }
+              }
+            }
+          }
+
       - name: Install Nullsoft Scriptable Install System (NSIS)
         run: choco install nsis -y
 

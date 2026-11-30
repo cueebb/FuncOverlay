@@ -577,8 +577,7 @@ namespace FuncOverlay
 
         private void RestartFuncOverlay_Click(object sender, RoutedEventArgs e)
         {
-            _pluginManager.LoadAllPlugins();
-            _mainWindow.ReloadOverlayContent();
+            _mainWindow.ReloadOverlayContent(fullPluginRestart: true);
             RefreshInstalledPluginsList();
             ShowToast("FuncOverlay plugins reloaded successfully.");
         }

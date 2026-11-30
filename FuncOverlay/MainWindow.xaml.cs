@@ -86,6 +86,10 @@ namespace FuncOverlay
             new Dictionary<string, Border>(StringComparer.OrdinalIgnoreCase);
         private readonly Dictionary<string, TextBox> _searchInputBoxes =
             new Dictionary<string, TextBox>(StringComparer.OrdinalIgnoreCase);
+        private readonly Dictionary<string, Dictionary<string, TextBox>> _universalInputBoxes =
+            new Dictionary<string, Dictionary<string, TextBox>>(StringComparer.OrdinalIgnoreCase);
+        private readonly List<(Border Trigger, Popup Popup)> _openSelectPopups =
+            new List<(Border Trigger, Popup Popup)>();
         private readonly Dictionary<string, MediaControllerViewHolder> _mediaViews =
             new Dictionary<string, MediaControllerViewHolder>(StringComparer.OrdinalIgnoreCase);
         private readonly List<MonitorOverlayWindow> _secondaryWindows = new List<MonitorOverlayWindow>();
@@ -119,6 +123,12 @@ namespace FuncOverlay
             _pluginManager = pluginManager;
             _intentRouter = new PluginIntentRouter(_pluginManager, this);
             _pluginHostService = new PluginHostService(this.Dispatcher, _intentRouter);
+            _pluginHostService.AttachHost(
+                _pluginManager,
+                () => _isOverlayVisible,
+                () => _windowHandle,
+                RepositionAllWidgets,
+                SyncSettingsWindowIfOpen);
             _mediaSessionService = new MediaSessionService(this.Dispatcher);
             _mediaSessionService.SnapshotUpdated += OnMediaSnapshotUpdated;
             _pluginHostService.PluginRenderReceived += OnPluginRenderReceived;
@@ -277,7 +287,7 @@ namespace FuncOverlay
             return connected;
         }
 
-        private void CloseAllMediaPopups(MediaControllerViewHolder? except = null)
+        private void CloseAllMediaPopups(MediaControllerViewHolder? except = null, Popup? exceptSelectPopup = null)
         {
             foreach (var mv in _mediaViews.Values)
             {
@@ -286,6 +296,26 @@ namespace FuncOverlay
                     mv.CloseSourcePopup();
                 }
             }
+
+            foreach (var pair in _openSelectPopups)
+            {
+                if (!ReferenceEquals(pair.Popup, exceptSelectPopup) && pair.Popup.IsOpen)
+                {
+                    pair.Popup.IsOpen = false;
+                }
+            }
+        }
+
+        private static bool IsDescendantOf(DependencyObject? dep, DependencyObject ancestor)
+        {
+            while (dep != null)
+            {
+                if (ReferenceEquals(dep, ancestor)) return true;
+                dep = dep is Visual || dep is System.Windows.Media.Media3D.Visual3D
+                    ? VisualTreeHelper.GetParent(dep)
+                    : LogicalTreeHelper.GetParent(dep);
+            }
+            return false;
         }
 
         private void OnOverlaySurfacePreviewMouseDown(object? sender, MouseButtonEventArgs e)
@@ -294,6 +324,17 @@ namespace FuncOverlay
             foreach (var mv in _mediaViews.Values)
             {
                 if (mv.IsClickInsideSourceButton(orig))
+                {
+                    return;
+                }
+            }
+            foreach (var pair in _openSelectPopups)
+            {
+                if (IsDescendantOf(orig, pair.Trigger))
+                {
+                    return;
+                }
+                if (pair.Popup.Child != null && IsDescendantOf(orig, pair.Popup.Child))
                 {
                     return;
                 }
@@ -687,15 +728,32 @@ namespace FuncOverlay
             }
         }
 
-        public void ReloadOverlayContent()
+        public void ReloadOverlayContent(bool fullPluginRestart = false)
         {
+            if (fullPluginRestart)
+            {
+                _pluginHostService.StopAllPlugins();
+                _pluginManager.LoadAllPlugins();
+            }
+
             var connected = SyncMonitorListsWithSystem(saveIfChanged: false);
             ApplyMonitorWindowLayout(connected, isActivation: false);
+            _pluginHostService.SyncKeepAlivePlugins(_pluginManager.LoadedPluginFolders);
             RebuildPluginWidgetsForCurrentCanvases(connected);
 
             if (_isOverlayVisible)
             {
                 _pluginHostService.StartAllForOpenOverlay(_pluginManager.LoadedPluginFolders);
+            }
+        }
+
+        public void UpdatePluginCardWidth(string pluginId, int width)
+        {
+            if (width < 180) return;
+            if (_pluginCards.TryGetValue(pluginId, out var entry))
+            {
+                entry.Folder.Metadata.size.width = width;
+                entry.Card.Width = width;
             }
         }
 
@@ -707,8 +765,10 @@ namespace FuncOverlay
             _pluginCards.Clear();
             _pluginTitleBars.Clear();
             _searchInputBoxes.Clear();
+            _universalInputBoxes.Clear();
             _pluginCanvasMap.Clear();
             CloseAllMediaPopups();
+            _openSelectPopups.Clear();
             _mediaViews.Clear();
             _draggingPluginId = null;
 
@@ -998,8 +1058,23 @@ namespace FuncOverlay
         private void OnPluginRenderReceived(string pluginId, PluginRenderPayload payload)
         {
             _latestPayloads[pluginId] = payload;
+            if (payload.width.HasValue && payload.width.Value >= 180 && _pluginCards.TryGetValue(pluginId, out var cardEntry))
+            {
+                cardEntry.Card.Width = payload.width.Value;
+            }
+
             if (_dynamicBodyContainers.TryGetValue(pluginId, out Border? bodyHost))
             {
+                if (_pluginHostService.TryGetNativePluginView(pluginId) is UIElement nativeView)
+                {
+                    if (!ReferenceEquals(bodyHost.Child, nativeView))
+                    {
+                        bodyHost.Child = nativeView;
+                        Dispatcher.BeginInvoke(DispatcherPriority.Loaded, new Action(RepositionAllWidgets));
+                    }
+                    return;
+                }
+
                 if (string.Equals(payload.layout, "media_controller", StringComparison.OrdinalIgnoreCase) &&
                     _mediaViews.TryGetValue(pluginId, out MediaControllerViewHolder? existingMediaView) &&
                     ReferenceEquals(bodyHost.Child, existingMediaView.RootElement))
@@ -1009,7 +1084,41 @@ namespace FuncOverlay
                     return;
                 }
 
+                string? focusedInputId = null;
+                int caretIndex = -1;
+                if (_universalInputBoxes.TryGetValue(pluginId, out var inputs))
+                {
+                    foreach (var kv in inputs)
+                    {
+                        if (kv.Value.IsKeyboardFocused)
+                        {
+                            focusedInputId = kv.Key;
+                            caretIndex = kv.Value.CaretIndex;
+                            break;
+                        }
+                    }
+                }
+
                 bodyHost.Child = BuildInteractiveGrayPluginBody(pluginId, payload);
+
+                if (focusedInputId != null &&
+                    _universalInputBoxes.TryGetValue(pluginId, out var rebuiltInputs) &&
+                    rebuiltInputs.TryGetValue(focusedInputId, out TextBox? restoredBox))
+                {
+                    Dispatcher.BeginInvoke(DispatcherPriority.Input, new Action(() =>
+                    {
+                        if (restoredBox.IsLoaded)
+                        {
+                            restoredBox.Focus();
+                            Keyboard.Focus(restoredBox);
+                            if (caretIndex >= 0 && caretIndex <= restoredBox.Text.Length)
+                            {
+                                restoredBox.CaretIndex = caretIndex;
+                            }
+                        }
+                    }));
+                }
+
                 Dispatcher.BeginInvoke(DispatcherPriority.Loaded, new Action(RepositionAllWidgets));
             }
         }
@@ -1030,9 +1139,14 @@ namespace FuncOverlay
             bool isMusicController = string.Equals(plugin.widgetType, "music_controller", StringComparison.OrdinalIgnoreCase) ||
                                      string.Equals(plugin.id, "music_controller", StringComparison.OrdinalIgnoreCase);
 
-            double width = plugin.size.width >= 180
-                ? plugin.size.width
-                : (isObsShortcuts ? 252 : (isSimpleCalc ? 256 : ((isShareXShortcuts || isPowerToysShortcuts) ? 296 : (isCircleToSearch ? 348 : (isMusicController ? 440 : 300)))));
+            double payloadWidth = _latestPayloads.TryGetValue(plugin.id, out var cachedPayload) && cachedPayload.width.HasValue
+                ? cachedPayload.width.Value
+                : 0;
+            double width = payloadWidth >= 180
+                ? payloadWidth
+                : (plugin.size.width >= 180
+                    ? plugin.size.width
+                    : (isObsShortcuts ? 252 : (isSimpleCalc ? 256 : ((isShareXShortcuts || isPowerToysShortcuts) ? 296 : (isCircleToSearch ? 348 : (isMusicController ? 440 : 300))))));
 
             // Unified Gray Plugin Style
             Border card = new Border
@@ -1164,7 +1278,11 @@ namespace FuncOverlay
             };
             _dynamicBodyContainers[plugin.id] = bodyHost;
 
-            if (_latestPayloads.TryGetValue(plugin.id, out PluginRenderPayload? existingPayload))
+            if (_pluginHostService.TryGetNativePluginView(plugin.id) is UIElement nativePluginView)
+            {
+                bodyHost.Child = nativePluginView;
+            }
+            else if (_latestPayloads.TryGetValue(plugin.id, out PluginRenderPayload? existingPayload))
             {
                 bodyHost.Child = BuildInteractiveGrayPluginBody(plugin.id, existingPayload);
             }
@@ -1474,6 +1592,12 @@ namespace FuncOverlay
 
         private UIElement BuildInteractiveGrayPluginBody(string pluginId, PluginRenderPayload payload)
         {
+            if (string.Equals(payload.layout, "ui", StringComparison.OrdinalIgnoreCase) ||
+                payload.ui != null)
+            {
+                return BuildUniversalUiBody(pluginId, payload.ui ?? new PluginUiNode());
+            }
+
             if (string.Equals(payload.layout, "media_controller", StringComparison.OrdinalIgnoreCase) ||
                 payload.mediaConfig != null)
             {
@@ -1566,6 +1690,975 @@ namespace FuncOverlay
             }
 
             return container;
+        }
+
+        private UIElement BuildUniversalUiBody(string pluginId, PluginUiNode rootNode)
+        {
+            _universalInputBoxes[pluginId] = new Dictionary<string, TextBox>(StringComparer.OrdinalIgnoreCase);
+            return BuildUniversalUiNode(pluginId, rootNode);
+        }
+
+        private UIElement BuildUniversalUiNode(string pluginId, PluginUiNode node, Thickness? fallbackMargin = null)
+        {
+            string type = (node.type ?? "vstack").Trim().ToLowerInvariant();
+            UIElement element;
+
+            switch (type)
+            {
+                case "hstack":
+                {
+                    var sp = new StackPanel { Orientation = Orientation.Horizontal };
+                    AppendChildrenWithSpacing(pluginId, sp, node.children, node.spacing ?? 6, isHorizontal: true);
+                    element = sp;
+                    break;
+                }
+                case "grid":
+                {
+                    var grid = new Grid();
+                    if (node.columns != null && node.columns.Count > 0)
+                    {
+                        foreach (string colSpec in node.columns)
+                        {
+                            grid.ColumnDefinitions.Add(new ColumnDefinition { Width = ParseUiGridLength(colSpec) });
+                        }
+                    }
+                    else if (node.children != null)
+                    {
+                        int maxCol = 0;
+                        foreach (var ch in node.children)
+                        {
+                            if ((ch.col ?? 0) + Math.Max(1, ch.colSpan ?? 1) > maxCol)
+                                maxCol = (ch.col ?? 0) + Math.Max(1, ch.colSpan ?? 1);
+                        }
+                        for (int c = 0; c < Math.Max(1, maxCol); c++)
+                        {
+                            grid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+                        }
+                    }
+
+                    if (node.rows != null && node.rows.Count > 0)
+                    {
+                        foreach (string rowSpec in node.rows)
+                        {
+                            grid.RowDefinitions.Add(new RowDefinition { Height = ParseUiGridLength(rowSpec) });
+                        }
+                    }
+                    else if (node.children != null)
+                    {
+                        int maxRow = 0;
+                        foreach (var ch in node.children)
+                        {
+                            if ((ch.row ?? 0) + Math.Max(1, ch.rowSpan ?? 1) > maxRow)
+                                maxRow = (ch.row ?? 0) + Math.Max(1, ch.rowSpan ?? 1);
+                        }
+                        for (int r = 0; r < Math.Max(1, maxRow); r++)
+                        {
+                            grid.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
+                        }
+                    }
+
+                    if (node.children != null)
+                    {
+                        foreach (var ch in node.children)
+                        {
+                            UIElement childEl = BuildUniversalUiNode(pluginId, ch);
+                            grid.Children.Add(childEl);
+                        }
+                    }
+                    element = grid;
+                    break;
+                }
+                case "box":
+                {
+                    var border = new Border
+                    {
+                        Background = ParseOptionalHexBrush(node.background) ?? new SolidColorBrush(MediaColor.FromRgb(29, 29, 34)),
+                        BorderBrush = ParseOptionalHexBrush(node.borderColor) ?? new SolidColorBrush(MediaColor.FromRgb(45, 45, 52)),
+                        BorderThickness = new Thickness(node.borderThickness ?? 1),
+                        CornerRadius = new CornerRadius(node.cornerRadius ?? 8),
+                        Padding = ParseUiThickness(node.padding) ?? new Thickness(8)
+                    };
+                    if (node.children != null && node.children.Count == 1)
+                    {
+                        border.Child = BuildUniversalUiNode(pluginId, node.children[0]);
+                    }
+                    else if (node.children != null && node.children.Count > 1)
+                    {
+                        var sp = new StackPanel { Orientation = Orientation.Vertical };
+                        AppendChildrenWithSpacing(pluginId, sp, node.children, node.spacing ?? 6, isHorizontal: false);
+                        border.Child = sp;
+                    }
+                    if (!string.IsNullOrEmpty(node.clickAction))
+                    {
+                        border.Cursor = System.Windows.Input.Cursors.Hand;
+                        border.MouseLeftButtonDown += (s, e) =>
+                        {
+                            DispatchPluginAction(pluginId, node.clickAction, node.value);
+                            e.Handled = true;
+                        };
+                    }
+                    element = border;
+                    break;
+                }
+                case "text":
+                {
+                    MediaColor fgDefault = node.muted
+                        ? MediaColor.FromRgb(161, 161, 170)
+                        : MediaColor.FromRgb(244, 244, 245);
+                    var tb = new TextBlock
+                    {
+                        Text = node.text ?? node.label ?? string.Empty,
+                        FontSize = node.fontSize ?? 12,
+                        FontWeight = node.bold ? FontWeights.SemiBold : FontWeights.Normal,
+                        FontStyle = node.italic ? FontStyles.Italic : FontStyles.Normal,
+                        Foreground = ParseHexBrush(node.color, fgDefault),
+                        TextWrapping = node.wrap ? TextWrapping.Wrap : TextWrapping.NoWrap,
+                        TextTrimming = node.wrap ? TextTrimming.None : TextTrimming.CharacterEllipsis
+                    };
+                    if (!string.IsNullOrWhiteSpace(node.fontFamily))
+                    {
+                        tb.FontFamily = new MediaFontFamily(node.fontFamily);
+                    }
+                    if (string.Equals(node.align, "center", StringComparison.OrdinalIgnoreCase))
+                    {
+                        tb.TextAlignment = TextAlignment.Center;
+                    }
+                    else if (string.Equals(node.align, "right", StringComparison.OrdinalIgnoreCase))
+                    {
+                        tb.TextAlignment = TextAlignment.Right;
+                    }
+                    element = tb;
+                    break;
+                }
+                case "badge":
+                {
+                    var row = new StackPanel
+                    {
+                        Orientation = Orientation.Horizontal,
+                        VerticalAlignment = VerticalAlignment.Center
+                    };
+                    if (!string.IsNullOrWhiteSpace(node.dotColor))
+                    {
+                        row.Children.Add(new Ellipse
+                        {
+                            Width = 7,
+                            Height = 7,
+                            Fill = ParseHexBrush(node.dotColor, MediaColor.FromRgb(161, 161, 170)),
+                            VerticalAlignment = VerticalAlignment.Center,
+                            Margin = new Thickness(0, 0, 5, 0)
+                        });
+                    }
+                    row.Children.Add(new TextBlock
+                    {
+                        Text = node.text ?? node.label ?? string.Empty,
+                        FontFamily = new MediaFontFamily(string.IsNullOrWhiteSpace(node.fontFamily) ? "Consolas" : node.fontFamily),
+                        FontSize = node.fontSize ?? 10.5,
+                        FontWeight = node.bold ? FontWeights.SemiBold : FontWeights.Medium,
+                        Foreground = ParseHexBrush(node.color, MediaColor.FromRgb(228, 228, 231)),
+                        VerticalAlignment = VerticalAlignment.Center
+                    });
+                    element = new Border
+                    {
+                        Background = ParseOptionalHexBrush(node.background) ?? new SolidColorBrush(MediaColor.FromRgb(38, 38, 44)),
+                        BorderBrush = ParseOptionalHexBrush(node.borderColor) ?? new SolidColorBrush(MediaColor.FromRgb(58, 58, 66)),
+                        BorderThickness = new Thickness(node.borderThickness ?? 1),
+                        CornerRadius = new CornerRadius(node.cornerRadius ?? 6),
+                        Padding = ParseUiThickness(node.padding) ?? new Thickness(8, 3, 8, 3),
+                        Child = row
+                    };
+                    break;
+                }
+                case "divider":
+                {
+                    element = new Border
+                    {
+                        Height = node.height ?? 1,
+                        Background = ParseOptionalHexBrush(node.background ?? node.borderColor) ?? new SolidColorBrush(MediaColor.FromRgb(45, 45, 50)),
+                        SnapsToDevicePixels = true
+                    };
+                    break;
+                }
+                case "spacer":
+                {
+                    element = new Border
+                    {
+                        Width = node.width ?? 0,
+                        Height = node.height ?? 4,
+                        Background = MediaBrushes.Transparent
+                    };
+                    break;
+                }
+                case "button":
+                {
+                    element = BuildUniversalButtonNode(pluginId, node);
+                    break;
+                }
+                case "input":
+                {
+                    element = BuildUniversalInputNode(pluginId, node);
+                    break;
+                }
+                case "select":
+                {
+                    element = BuildUniversalSelectNode(pluginId, node);
+                    break;
+                }
+                case "toggle":
+                {
+                    element = BuildUniversalToggleNode(pluginId, node);
+                    break;
+                }
+                case "keybind":
+                {
+                    element = BuildUniversalKeybindNode(pluginId, node);
+                    break;
+                }
+                default: // "vstack"
+                {
+                    var sp = new StackPanel { Orientation = Orientation.Vertical };
+                    AppendChildrenWithSpacing(pluginId, sp, node.children, node.spacing ?? 6, isHorizontal: false);
+                    element = sp;
+                    break;
+                }
+            }
+
+            if (element is FrameworkElement fe)
+            {
+                ApplyUiElementProperties(fe, node, fallbackMargin);
+            }
+            return element;
+        }
+
+        private void AppendChildrenWithSpacing(
+            string pluginId,
+            StackPanel panel,
+            List<PluginUiNode>? children,
+            double spacing,
+            bool isHorizontal)
+        {
+            if (children == null || children.Count == 0) return;
+
+            for (int i = 0; i < children.Count; i++)
+            {
+                Thickness? gap = null;
+                if (i < children.Count - 1 && spacing > 0)
+                {
+                    gap = isHorizontal ? new Thickness(0, 0, spacing, 0) : new Thickness(0, 0, 0, spacing);
+                }
+                panel.Children.Add(BuildUniversalUiNode(pluginId, children[i], gap));
+            }
+        }
+
+        private UIElement BuildUniversalButtonNode(string pluginId, PluginUiNode node)
+        {
+            string variant = (node.variant ?? "secondary").Trim().ToLowerInvariant();
+            MediaColor idleBgCol, hoverBgCol, pressBgCol, borderCol, fgCol;
+
+            switch (variant)
+            {
+                case "primary":
+                    idleBgCol = MediaColor.FromRgb(244, 244, 245);
+                    hoverBgCol = MediaColor.FromRgb(255, 255, 255);
+                    pressBgCol = MediaColor.FromRgb(212, 212, 216);
+                    borderCol = MediaColor.FromRgb(244, 244, 245);
+                    fgCol = MediaColor.FromRgb(24, 24, 27);
+                    break;
+                case "accent":
+                    idleBgCol = MediaColor.FromRgb(255, 255, 255);
+                    hoverBgCol = MediaColor.FromRgb(228, 228, 231);
+                    pressBgCol = MediaColor.FromRgb(212, 212, 216);
+                    borderCol = MediaColor.FromRgb(255, 255, 255);
+                    fgCol = MediaColor.FromRgb(9, 9, 11);
+                    break;
+                case "danger":
+                    idleBgCol = MediaColor.FromRgb(63, 29, 34);
+                    hoverBgCol = MediaColor.FromRgb(82, 35, 42);
+                    pressBgCol = MediaColor.FromRgb(102, 41, 50);
+                    borderCol = MediaColor.FromRgb(127, 29, 29);
+                    fgCol = MediaColor.FromRgb(254, 202, 202);
+                    break;
+                case "ghost":
+                    idleBgCol = MediaColor.FromArgb(0, 0, 0, 0);
+                    hoverBgCol = MediaColor.FromRgb(46, 46, 54);
+                    pressBgCol = MediaColor.FromRgb(58, 58, 68);
+                    borderCol = MediaColor.FromArgb(0, 0, 0, 0);
+                    fgCol = MediaColor.FromRgb(212, 212, 216);
+                    break;
+                default: // "secondary"
+                    idleBgCol = node.active ? MediaColor.FromRgb(56, 56, 64) : MediaColor.FromRgb(42, 42, 46);
+                    hoverBgCol = MediaColor.FromRgb(58, 58, 66);
+                    pressBgCol = MediaColor.FromRgb(74, 74, 84);
+                    borderCol = node.active ? MediaColor.FromRgb(120, 120, 134) : MediaColor.FromRgb(63, 63, 70);
+                    fgCol = MediaColor.FromRgb(244, 244, 245);
+                    break;
+            }
+
+            SolidColorBrush idleBg = ParseOptionalHexBrush(node.background) ?? new SolidColorBrush(idleBgCol);
+            SolidColorBrush hoverBg = node.background != null ? idleBg : new SolidColorBrush(hoverBgCol);
+            SolidColorBrush pressBg = node.background != null ? idleBg : new SolidColorBrush(pressBgCol);
+            SolidColorBrush borderBrush = ParseOptionalHexBrush(node.borderColor) ?? new SolidColorBrush(borderCol);
+            SolidColorBrush fgBrush = ParseHexBrush(node.color, fgCol);
+
+            Border btn = new Border
+            {
+                Background = idleBg,
+                BorderBrush = borderBrush,
+                BorderThickness = new Thickness(node.borderThickness ?? (variant == "ghost" ? 0 : 1)),
+                CornerRadius = new CornerRadius(node.cornerRadius ?? 7),
+                Padding = ParseUiThickness(node.padding) ?? new Thickness(10, 6, 10, 6),
+                Cursor = node.disabled ? System.Windows.Input.Cursors.Arrow : System.Windows.Input.Cursors.Hand,
+                SnapsToDevicePixels = true
+            };
+
+            StackPanel content = new StackPanel
+            {
+                Orientation = Orientation.Horizontal,
+                HorizontalAlignment = HorizontalAlignment.Center,
+                VerticalAlignment = VerticalAlignment.Center
+            };
+
+            if (!string.IsNullOrWhiteSpace(node.dotColor))
+            {
+                content.Children.Add(new Ellipse
+                {
+                    Width = 8,
+                    Height = 8,
+                    Fill = ParseHexBrush(node.dotColor, fgCol),
+                    VerticalAlignment = VerticalAlignment.Center,
+                    Margin = new Thickness(0, 0, string.IsNullOrEmpty(node.text ?? node.label) ? 0 : 6, 0)
+                });
+            }
+
+            if (node.iconPaths != null && node.iconPaths.Count > 0)
+            {
+                content.Children.Add(BuildVectorIconElement(
+                    node.iconPaths,
+                    ParseHexBrush(node.iconColor, fgCol),
+                    node.iconStrokeWidth ?? 1.8,
+                    size: 14));
+            }
+            else if (TryGetNamedButtonIconPaths(node.icon, out string[] namedPaths))
+            {
+                content.Children.Add(BuildVectorIconElement(
+                    namedPaths,
+                    ParseHexBrush(node.iconColor, fgCol),
+                    node.iconStrokeWidth ?? 1.8,
+                    size: 14));
+            }
+
+            string btnText = node.text ?? node.label ?? string.Empty;
+            if (!string.IsNullOrEmpty(btnText))
+            {
+                content.Children.Add(new TextBlock
+                {
+                    Text = btnText,
+                    FontFamily = new MediaFontFamily(string.IsNullOrWhiteSpace(node.fontFamily) ? "Segoe UI" : node.fontFamily),
+                    FontSize = node.fontSize ?? 12,
+                    FontWeight = node.bold || variant == "primary" || variant == "accent" ? FontWeights.SemiBold : FontWeights.Medium,
+                    Foreground = fgBrush,
+                    VerticalAlignment = VerticalAlignment.Center,
+                    TextTrimming = TextTrimming.CharacterEllipsis
+                });
+            }
+
+            btn.Child = content;
+
+            if (!node.disabled)
+            {
+                string actionId = node.clickAction ?? node.id ?? string.Empty;
+                btn.MouseEnter += (s, e) => btn.Background = hoverBg;
+                btn.MouseLeave += (s, e) => btn.Background = idleBg;
+                btn.MouseLeftButtonDown += (s, e) =>
+                {
+                    btn.Background = pressBg;
+                    if (!string.IsNullOrEmpty(actionId))
+                    {
+                        DispatchPluginAction(pluginId, actionId, node.value);
+                    }
+                    e.Handled = true;
+                };
+                btn.MouseLeftButtonUp += (s, e) =>
+                {
+                    btn.Background = btn.IsMouseOver ? hoverBg : idleBg;
+                    e.Handled = true;
+                };
+            }
+
+            return btn;
+        }
+
+        private UIElement BuildUniversalInputNode(string pluginId, PluginUiNode node)
+        {
+            SolidColorBrush idleBorder = ParseOptionalHexBrush(node.borderColor) ?? new SolidColorBrush(MediaColor.FromRgb(63, 63, 70));
+            SolidColorBrush focusBorder = new SolidColorBrush(MediaColor.FromRgb(120, 120, 134));
+            SolidColorBrush boxBg = ParseOptionalHexBrush(node.background) ?? new SolidColorBrush(
+                node.readOnly ? MediaColor.FromRgb(27, 27, 32) : MediaColor.FromRgb(34, 34, 40));
+
+            Border frame = new Border
+            {
+                Height = node.height ?? 30,
+                Background = boxBg,
+                BorderBrush = idleBorder,
+                BorderThickness = new Thickness(node.borderThickness ?? 1),
+                CornerRadius = new CornerRadius(node.cornerRadius ?? 6),
+                Padding = ParseUiThickness(node.padding) ?? new Thickness(9, 0, 9, 0),
+                Cursor = node.readOnly ? System.Windows.Input.Cursors.Arrow : System.Windows.Input.Cursors.IBeam
+            };
+
+            Grid grid = new Grid { VerticalAlignment = VerticalAlignment.Center };
+            string initialVal = node.value ?? string.Empty;
+
+            TextBlock placeholderTb = new TextBlock
+            {
+                Text = node.placeholder ?? string.Empty,
+                FontFamily = new MediaFontFamily(string.IsNullOrWhiteSpace(node.fontFamily) ? "Consolas, Segoe UI" : node.fontFamily),
+                FontSize = node.fontSize ?? 12,
+                Foreground = new SolidColorBrush(MediaColor.FromRgb(113, 113, 122)),
+                VerticalAlignment = VerticalAlignment.Center,
+                IsHitTestVisible = false,
+                Visibility = string.IsNullOrEmpty(initialVal) ? Visibility.Visible : Visibility.Collapsed
+            };
+
+            TextBox tb = new TextBox
+            {
+                Text = initialVal,
+                IsReadOnly = node.readOnly,
+                IsReadOnlyCaretVisible = false,
+                Focusable = !node.readOnly,
+                Cursor = node.readOnly ? System.Windows.Input.Cursors.Arrow : System.Windows.Input.Cursors.IBeam,
+                FontFamily = new MediaFontFamily(string.IsNullOrWhiteSpace(node.fontFamily) ? "Consolas, Segoe UI" : node.fontFamily),
+                FontSize = node.fontSize ?? 12,
+                Foreground = ParseHexBrush(node.color, node.readOnly ? MediaColor.FromRgb(212, 212, 216) : MediaColor.FromRgb(244, 244, 245)),
+                CaretBrush = new SolidColorBrush(MediaColor.FromRgb(244, 244, 245)),
+                SelectionBrush = new SolidColorBrush(MediaColor.FromRgb(82, 82, 91)),
+                Background = MediaBrushes.Transparent,
+                BorderThickness = new Thickness(0),
+                Padding = new Thickness(0),
+                VerticalContentAlignment = VerticalAlignment.Center,
+                AcceptsReturn = false
+            };
+
+            if (string.Equals(node.align, "right", StringComparison.OrdinalIgnoreCase))
+            {
+                tb.TextAlignment = TextAlignment.Right;
+                placeholderTb.HorizontalAlignment = HorizontalAlignment.Right;
+            }
+            else if (string.Equals(node.align, "center", StringComparison.OrdinalIgnoreCase))
+            {
+                tb.TextAlignment = TextAlignment.Center;
+                placeholderTb.HorizontalAlignment = HorizontalAlignment.Center;
+            }
+
+            if (!string.IsNullOrEmpty(node.id) && _universalInputBoxes.TryGetValue(pluginId, out var pluginInputs))
+            {
+                pluginInputs[node.id] = tb;
+            }
+
+            if (!node.readOnly)
+            {
+                string inputType = (node.inputType ?? "text").Trim().ToLowerInvariant();
+                tb.PreviewTextInput += (s, e) =>
+                {
+                    if (inputType == "int")
+                    {
+                        foreach (char ch in e.Text)
+                        {
+                            if (!char.IsDigit(ch))
+                            {
+                                e.Handled = true;
+                                return;
+                            }
+                        }
+                    }
+                    else if (inputType == "number")
+                    {
+                        foreach (char ch in e.Text)
+                        {
+                            if (!char.IsDigit(ch) && ch != '.')
+                            {
+                                e.Handled = true;
+                                return;
+                            }
+                        }
+                    }
+                };
+
+                tb.TextChanged += (s, e) =>
+                {
+                    placeholderTb.Visibility = string.IsNullOrEmpty(tb.Text)
+                        ? Visibility.Visible
+                        : Visibility.Collapsed;
+                    if (!string.IsNullOrEmpty(node.changeAction))
+                    {
+                        DispatchPluginAction(pluginId, node.changeAction, tb.Text);
+                    }
+                };
+
+                tb.GotKeyboardFocus += (s, e) => frame.BorderBrush = focusBorder;
+                tb.LostKeyboardFocus += (s, e) =>
+                {
+                    frame.BorderBrush = idleBorder;
+                    if (!string.IsNullOrEmpty(node.submitAction))
+                    {
+                        DispatchPluginAction(pluginId, node.submitAction, tb.Text);
+                    }
+                };
+
+                tb.PreviewKeyDown += (s, e) =>
+                {
+                    if (e.Key == Key.Enter)
+                    {
+                        string action = node.submitAction ?? node.changeAction ?? node.id ?? string.Empty;
+                        if (!string.IsNullOrEmpty(action))
+                        {
+                            DispatchPluginAction(pluginId, action, tb.Text);
+                        }
+                        e.Handled = true;
+                    }
+                    else if (e.Key == Key.Escape && _isOverlayVisible)
+                    {
+                        HideOverlayWithAnimation();
+                        e.Handled = true;
+                    }
+                };
+
+                frame.MouseLeftButtonDown += (s, e) =>
+                {
+                    tb.Focus();
+                    Keyboard.Focus(tb);
+                    e.Handled = true;
+                };
+            }
+
+            grid.Children.Add(placeholderTb);
+            grid.Children.Add(tb);
+            frame.Child = grid;
+            return frame;
+        }
+
+        private UIElement BuildUniversalSelectNode(string pluginId, PluginUiNode node)
+        {
+            SolidColorBrush idleBg = ParseOptionalHexBrush(node.background) ?? new SolidColorBrush(MediaColor.FromRgb(34, 34, 40));
+            SolidColorBrush idleBorder = ParseOptionalHexBrush(node.borderColor) ?? new SolidColorBrush(MediaColor.FromRgb(63, 63, 70));
+            SolidColorBrush hoverBorder = new SolidColorBrush(MediaColor.FromRgb(102, 102, 114));
+
+            var options = node.options ?? new List<PluginUiOption>();
+            string currentVal = node.value ?? (options.Count > 0 ? options[0].value : string.Empty);
+            string selectedLabel = options.Find(o => string.Equals(o.value, currentVal, StringComparison.OrdinalIgnoreCase))?.label
+                ?? currentVal;
+
+            Border trigger = new Border
+            {
+                Height = node.height ?? 30,
+                Background = idleBg,
+                BorderBrush = idleBorder,
+                BorderThickness = new Thickness(node.borderThickness ?? 1),
+                CornerRadius = new CornerRadius(node.cornerRadius ?? 6),
+                Padding = ParseUiThickness(node.padding) ?? new Thickness(9, 0, 8, 0),
+                Cursor = node.disabled ? System.Windows.Input.Cursors.Arrow : System.Windows.Input.Cursors.Hand
+            };
+
+            Grid triggerGrid = new Grid();
+            triggerGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+            triggerGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+
+            TextBlock selectedTb = new TextBlock
+            {
+                Text = selectedLabel,
+                FontFamily = new MediaFontFamily(string.IsNullOrWhiteSpace(node.fontFamily) ? "Segoe UI" : node.fontFamily),
+                FontSize = node.fontSize ?? 12,
+                Foreground = ParseHexBrush(node.color, MediaColor.FromRgb(244, 244, 245)),
+                VerticalAlignment = VerticalAlignment.Center,
+                TextTrimming = TextTrimming.CharacterEllipsis,
+                Margin = new Thickness(0, 0, 6, 0)
+            };
+
+            UIElement chevron = BuildVectorIconElement(
+                new[] { "M6,9 L12,15 L18,9" },
+                new SolidColorBrush(MediaColor.FromRgb(161, 161, 170)),
+                1.8,
+                size: 12);
+
+            Grid.SetColumn(selectedTb, 0);
+            Grid.SetColumn(chevron, 1);
+            triggerGrid.Children.Add(selectedTb);
+            triggerGrid.Children.Add(chevron);
+            trigger.Child = triggerGrid;
+
+            StackPanel menuPanel = new StackPanel { Orientation = Orientation.Vertical };
+            ScrollViewer scroller = new ScrollViewer
+            {
+                VerticalScrollBarVisibility = ScrollBarVisibility.Auto,
+                MaxHeight = 190,
+                Content = menuPanel
+            };
+
+            Border popupCard = new Border
+            {
+                Background = new SolidColorBrush(MediaColor.FromArgb(250, 24, 24, 29)),
+                BorderBrush = new SolidColorBrush(MediaColor.FromRgb(63, 63, 72)),
+                BorderThickness = new Thickness(1),
+                CornerRadius = new CornerRadius(7),
+                Padding = new Thickness(4),
+                Child = scroller
+            };
+            popupCard.MouseLeftButtonDown += (s, e) => e.Handled = true;
+
+            Popup popup = new Popup
+            {
+                Child = popupCard,
+                PlacementTarget = trigger,
+                Placement = PlacementMode.Bottom,
+                VerticalOffset = 4,
+                AllowsTransparency = true,
+                StaysOpen = true
+            };
+
+            _openSelectPopups.Add((trigger, popup));
+
+            SolidColorBrush rowHoverBg = new SolidColorBrush(MediaColor.FromRgb(52, 52, 60));
+            SolidColorBrush rowSelectedBg = new SolidColorBrush(MediaColor.FromRgb(42, 42, 50));
+            string actionId = node.changeAction ?? node.clickAction ?? node.id ?? string.Empty;
+
+            foreach (var opt in options)
+            {
+                bool isSel = string.Equals(opt.value, currentVal, StringComparison.OrdinalIgnoreCase);
+                Border row = new Border
+                {
+                    CornerRadius = new CornerRadius(5),
+                    Padding = new Thickness(8, 5, 8, 5),
+                    Margin = new Thickness(0, 1, 0, 1),
+                    Background = isSel ? rowSelectedBg : MediaBrushes.Transparent,
+                    Cursor = System.Windows.Input.Cursors.Hand
+                };
+
+                Grid rowGrid = new Grid();
+                rowGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+                rowGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+
+                TextBlock optText = new TextBlock
+                {
+                    Text = opt.label,
+                    FontFamily = new MediaFontFamily(string.IsNullOrWhiteSpace(node.fontFamily) ? "Segoe UI" : node.fontFamily),
+                    FontSize = node.fontSize ?? 12,
+                    FontWeight = isSel ? FontWeights.SemiBold : FontWeights.Normal,
+                    Foreground = MediaBrushes.White,
+                    VerticalAlignment = VerticalAlignment.Center
+                };
+                TextBlock check = new TextBlock
+                {
+                    Text = isSel ? "✓" : string.Empty,
+                    FontSize = 11,
+                    FontWeight = FontWeights.Bold,
+                    Foreground = new SolidColorBrush(MediaColor.FromRgb(228, 228, 231)),
+                    Margin = new Thickness(10, 0, 0, 0),
+                    VerticalAlignment = VerticalAlignment.Center
+                };
+
+                Grid.SetColumn(optText, 0);
+                Grid.SetColumn(check, 1);
+                rowGrid.Children.Add(optText);
+                rowGrid.Children.Add(check);
+                row.Child = rowGrid;
+
+                row.MouseEnter += (s, e) => row.Background = rowHoverBg;
+                row.MouseLeave += (s, e) => row.Background = isSel ? rowSelectedBg : MediaBrushes.Transparent;
+                row.MouseLeftButtonDown += (s, e) =>
+                {
+                    popup.IsOpen = false;
+                    selectedTb.Text = opt.label;
+                    if (!string.IsNullOrEmpty(actionId))
+                    {
+                        DispatchPluginAction(pluginId, actionId, opt.value);
+                    }
+                    e.Handled = true;
+                };
+
+                menuPanel.Children.Add(row);
+            }
+
+            if (!node.disabled)
+            {
+                trigger.MouseEnter += (s, e) => trigger.BorderBrush = hoverBorder;
+                trigger.MouseLeave += (s, e) => trigger.BorderBrush = idleBorder;
+                trigger.MouseLeftButtonDown += (s, e) =>
+                {
+                    if (popup.IsOpen)
+                    {
+                        popup.IsOpen = false;
+                    }
+                    else
+                    {
+                        CloseAllMediaPopups(exceptSelectPopup: popup);
+                        popupCard.MinWidth = Math.Max(trigger.ActualWidth, 110);
+                        popup.IsOpen = true;
+                    }
+                    e.Handled = true;
+                };
+            }
+
+            return trigger;
+        }
+
+        private UIElement BuildUniversalToggleNode(string pluginId, PluginUiNode node)
+        {
+            bool isChecked = node.@checked;
+            Border track = new Border
+            {
+                Width = 38,
+                Height = 20,
+                CornerRadius = new CornerRadius(10),
+                Background = isChecked
+                    ? new SolidColorBrush(MediaColor.FromRgb(244, 244, 245))
+                    : new SolidColorBrush(MediaColor.FromRgb(32, 32, 38)),
+                BorderBrush = isChecked
+                    ? new SolidColorBrush(MediaColor.FromRgb(244, 244, 245))
+                    : new SolidColorBrush(MediaColor.FromRgb(63, 63, 70)),
+                BorderThickness = new Thickness(1),
+                Padding = new Thickness(2),
+                Cursor = node.disabled ? System.Windows.Input.Cursors.Arrow : System.Windows.Input.Cursors.Hand,
+                VerticalAlignment = VerticalAlignment.Center
+            };
+
+            Border knob = new Border
+            {
+                Width = 14,
+                Height = 14,
+                CornerRadius = new CornerRadius(7),
+                Background = isChecked
+                    ? new SolidColorBrush(MediaColor.FromRgb(24, 24, 27))
+                    : new SolidColorBrush(MediaColor.FromRgb(161, 161, 170)),
+                HorizontalAlignment = isChecked ? HorizontalAlignment.Right : HorizontalAlignment.Left,
+                VerticalAlignment = VerticalAlignment.Center
+            };
+            track.Child = knob;
+
+            StackPanel row = new StackPanel
+            {
+                Orientation = Orientation.Horizontal,
+                VerticalAlignment = VerticalAlignment.Center
+            };
+            row.Children.Add(track);
+
+            string lbl = node.label ?? node.text ?? string.Empty;
+            if (!string.IsNullOrEmpty(lbl))
+            {
+                row.Children.Add(new TextBlock
+                {
+                    Text = lbl,
+                    FontSize = node.fontSize ?? 12,
+                    Foreground = ParseHexBrush(node.color, MediaColor.FromRgb(228, 228, 231)),
+                    VerticalAlignment = VerticalAlignment.Center,
+                    Margin = new Thickness(8, 0, 0, 0)
+                });
+            }
+
+            if (!node.disabled)
+            {
+                string actionId = node.changeAction ?? node.clickAction ?? node.id ?? string.Empty;
+                row.MouseLeftButtonDown += (s, e) =>
+                {
+                    isChecked = !isChecked;
+                    track.Background = isChecked
+                        ? new SolidColorBrush(MediaColor.FromRgb(244, 244, 245))
+                        : new SolidColorBrush(MediaColor.FromRgb(32, 32, 38));
+                    track.BorderBrush = isChecked
+                        ? new SolidColorBrush(MediaColor.FromRgb(244, 244, 245))
+                        : new SolidColorBrush(MediaColor.FromRgb(63, 63, 70));
+                    knob.Background = isChecked
+                        ? new SolidColorBrush(MediaColor.FromRgb(24, 24, 27))
+                        : new SolidColorBrush(MediaColor.FromRgb(161, 161, 170));
+                    knob.HorizontalAlignment = isChecked ? HorizontalAlignment.Right : HorizontalAlignment.Left;
+
+                    if (!string.IsNullOrEmpty(actionId))
+                    {
+                        DispatchPluginAction(pluginId, actionId, isChecked ? "true" : "false", isChecked ? 1.0 : 0.0);
+                    }
+                    e.Handled = true;
+                };
+            }
+
+            return row;
+        }
+
+        private UIElement BuildUniversalKeybindNode(string pluginId, PluginUiNode node)
+        {
+            SolidColorBrush bg = ParseOptionalHexBrush(node.background) ?? new SolidColorBrush(
+                node.listening ? MediaColor.FromRgb(42, 42, 50) : MediaColor.FromRgb(27, 27, 32));
+            SolidColorBrush border = ParseOptionalHexBrush(node.borderColor) ?? new SolidColorBrush(
+                node.listening ? MediaColor.FromRgb(244, 244, 245) : MediaColor.FromRgb(63, 63, 70));
+
+            Border box = new Border
+            {
+                Height = node.height ?? 30,
+                Background = bg,
+                BorderBrush = border,
+                BorderThickness = new Thickness(node.borderThickness ?? 1),
+                CornerRadius = new CornerRadius(node.cornerRadius ?? 6),
+                Padding = ParseUiThickness(node.padding) ?? new Thickness(9, 0, 9, 0),
+                Cursor = System.Windows.Input.Cursors.Hand,
+                Focusable = true
+            };
+
+            string displayText = node.listening
+                ? (string.IsNullOrEmpty(node.placeholder) ? "Press key..." : node.placeholder)
+                : (node.value ?? node.text ?? "None");
+
+            TextBlock tb = new TextBlock
+            {
+                Text = displayText,
+                FontFamily = new MediaFontFamily(string.IsNullOrWhiteSpace(node.fontFamily) ? "Consolas, Segoe UI" : node.fontFamily),
+                FontSize = node.fontSize ?? 11.5,
+                FontWeight = node.listening ? FontWeights.SemiBold : FontWeights.Normal,
+                Foreground = node.listening
+                    ? new SolidColorBrush(MediaColor.FromRgb(255, 255, 255))
+                    : ParseHexBrush(node.color, MediaColor.FromRgb(228, 228, 231)),
+                VerticalAlignment = VerticalAlignment.Center,
+                TextTrimming = TextTrimming.CharacterEllipsis
+            };
+            box.Child = tb;
+
+            string clickAct = node.clickAction ?? node.id ?? string.Empty;
+            box.MouseLeftButtonDown += (s, e) =>
+            {
+                box.Focus();
+                Keyboard.Focus(box);
+                if (!string.IsNullOrEmpty(clickAct))
+                {
+                    DispatchPluginAction(pluginId, clickAct, node.value);
+                }
+                e.Handled = true;
+            };
+
+            if (node.listening && !string.IsNullOrEmpty(node.changeAction))
+            {
+                box.PreviewKeyDown += (s, e) =>
+                {
+                    Key key = e.Key == Key.System ? e.SystemKey : e.Key;
+                    int vk = KeyInterop.VirtualKeyFromKey(key);
+                    string keyLabel = key switch
+                    {
+                        Key.LeftShift => "LShift",
+                        Key.RightShift => "RShift",
+                        Key.LeftAlt => "LAlt",
+                        Key.RightAlt => "RAlt",
+                        Key.LeftCtrl => "LCtrl",
+                        Key.RightCtrl => "RCtrl",
+                        Key.Return => "Enter",
+                        _ => key.ToString()
+                    };
+                    DispatchPluginAction(pluginId, node.changeAction, keyLabel, vk);
+                    e.Handled = true;
+                };
+            }
+
+            return box;
+        }
+
+        private static void ApplyUiElementProperties(FrameworkElement fe, PluginUiNode node, Thickness? fallbackMargin = null)
+        {
+            if (node.width.HasValue && node.width.Value > 0) fe.Width = node.width.Value;
+            if (node.height.HasValue && node.height.Value > 0) fe.Height = node.height.Value;
+            if (node.minWidth.HasValue && node.minWidth.Value > 0) fe.MinWidth = node.minWidth.Value;
+            if (node.maxWidth.HasValue && node.maxWidth.Value > 0) fe.MaxWidth = node.maxWidth.Value;
+            if (node.opacity.HasValue) fe.Opacity = Math.Clamp(node.opacity.Value, 0.0, 1.0);
+            if (node.disabled) fe.IsEnabled = false;
+
+            Thickness? parsedMargin = ParseUiThickness(node.margin);
+            if (parsedMargin.HasValue)
+            {
+                fe.Margin = parsedMargin.Value;
+            }
+            else if (fallbackMargin.HasValue)
+            {
+                fe.Margin = fallbackMargin.Value;
+            }
+
+            if (!string.IsNullOrWhiteSpace(node.align))
+            {
+                fe.HorizontalAlignment = node.align.Trim().ToLowerInvariant() switch
+                {
+                    "left" => HorizontalAlignment.Left,
+                    "center" => HorizontalAlignment.Center,
+                    "right" => HorizontalAlignment.Right,
+                    "stretch" => HorizontalAlignment.Stretch,
+                    _ => fe.HorizontalAlignment
+                };
+            }
+
+            if (!string.IsNullOrWhiteSpace(node.valign))
+            {
+                fe.VerticalAlignment = node.valign.Trim().ToLowerInvariant() switch
+                {
+                    "top" => VerticalAlignment.Top,
+                    "center" => VerticalAlignment.Center,
+                    "bottom" => VerticalAlignment.Bottom,
+                    "stretch" => VerticalAlignment.Stretch,
+                    _ => fe.VerticalAlignment
+                };
+            }
+
+            if (!string.IsNullOrEmpty(node.tooltip))
+            {
+                fe.ToolTip = new System.Windows.Controls.ToolTip
+                {
+                    Content = node.tooltip,
+                    Background = new SolidColorBrush(MediaColor.FromRgb(24, 24, 27)),
+                    Foreground = MediaBrushes.White,
+                    BorderBrush = new SolidColorBrush(MediaColor.FromRgb(63, 63, 70))
+                };
+            }
+
+            if (node.row.HasValue) Grid.SetRow(fe, Math.Max(0, node.row.Value));
+            if (node.col.HasValue) Grid.SetColumn(fe, Math.Max(0, node.col.Value));
+            if (node.rowSpan.HasValue && node.rowSpan.Value > 1) Grid.SetRowSpan(fe, node.rowSpan.Value);
+            if (node.colSpan.HasValue && node.colSpan.Value > 1) Grid.SetColumnSpan(fe, node.colSpan.Value);
+        }
+
+        private static Thickness? ParseUiThickness(double[]? values)
+        {
+            if (values == null || values.Length == 0) return null;
+            if (values.Length == 1) return new Thickness(values[0]);
+            if (values.Length == 2) return new Thickness(values[0], values[1], values[0], values[1]);
+            if (values.Length >= 4) return new Thickness(values[0], values[1], values[2], values[3]);
+            return null;
+        }
+
+        private static GridLength ParseUiGridLength(string? spec)
+        {
+            if (string.IsNullOrWhiteSpace(spec)) return new GridLength(1, GridUnitType.Star);
+            string s = spec.Trim();
+            if (string.Equals(s, "auto", StringComparison.OrdinalIgnoreCase)) return GridLength.Auto;
+            if (s.EndsWith("*", StringComparison.Ordinal))
+            {
+                string numPart = s.Substring(0, s.Length - 1).Trim();
+                double factor = string.IsNullOrEmpty(numPart)
+                    ? 1.0
+                    : (double.TryParse(numPart, System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out double f) ? Math.Max(0.01, f) : 1.0);
+                return new GridLength(factor, GridUnitType.Star);
+            }
+            if (s.EndsWith("px", StringComparison.OrdinalIgnoreCase))
+            {
+                s = s.Substring(0, s.Length - 2).Trim();
+            }
+            return double.TryParse(s, System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out double px)
+                ? new GridLength(Math.Max(0, px), GridUnitType.Pixel)
+                : new GridLength(1, GridUnitType.Star);
+        }
+
+        private static SolidColorBrush? ParseOptionalHexBrush(string? hex)
+        {
+            if (string.IsNullOrWhiteSpace(hex)) return null;
+            try
+            {
+                object parsed = MediaColorConverter.ConvertFromString(hex);
+                if (parsed is MediaColor color)
+                {
+                    return new SolidColorBrush(color);
+                }
+            }
+            catch { }
+            return null;
         }
 
         private UIElement BuildSearchBarPluginBody(string pluginId, PluginRenderPayload payload)
@@ -2357,6 +3450,7 @@ namespace FuncOverlay
             }
             ClearSecondaryWindows();
             _mediaSessionService.Dispose();
+            _pluginHostService.StopAllPlugins();
             _pluginHostService.Dispose();
             if (_windowHandle != IntPtr.Zero)
             {

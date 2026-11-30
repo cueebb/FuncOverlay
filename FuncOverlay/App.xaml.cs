@@ -99,8 +99,7 @@ namespace FuncOverlay
 
         private void RestartApplication()
         {
-            _pluginManager?.LoadAllPlugins();
-            _mainWindow?.ReloadOverlayContent();
+            _mainWindow?.ReloadOverlayContent(fullPluginRestart: true);
         }
 
         private void Application_Exit(object sender, System.Windows.ExitEventArgs e)

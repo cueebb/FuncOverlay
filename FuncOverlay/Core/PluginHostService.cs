@@ -4,11 +4,14 @@ using System.Collections.Generic;
 using System.Diagnostics;
 using System.IO;
 using System.Linq;
+using System.Reflection;
+using System.Runtime.Loader;
 using System.Text;
 using System.Text.Json;
 using System.Threading;
 using System.Threading.Tasks;
 using System.Windows.Threading;
+using FuncOverlay.Sdk;
 
 namespace FuncOverlay.Core
 {
@@ -68,11 +71,82 @@ namespace FuncOverlay.Core
         public bool showSourceDropdown { get; set; } = true;
     }
 
+    public class PluginUiOption
+    {
+        public string value { get; set; } = string.Empty;
+        public string label { get; set; } = string.Empty;
+    }
+
+    public class PluginUiNode
+    {
+        // Node type: "vstack" | "hstack" | "grid" | "box" | "text" | "badge" | "divider" | "spacer" | "button" | "input" | "select" | "toggle" | "keybind"
+        public string type { get; set; } = "vstack";
+        public string? id { get; set; }
+        public string? changeAction { get; set; }
+        public string? submitAction { get; set; }
+        public string? clickAction { get; set; }
+
+        // Layout
+        public List<string>? columns { get; set; }
+        public List<string>? rows { get; set; }
+        public int? row { get; set; }
+        public int? col { get; set; }
+        public int? rowSpan { get; set; }
+        public int? colSpan { get; set; }
+        public double? spacing { get; set; }
+        public double[]? padding { get; set; }
+        public double[]? margin { get; set; }
+        public double? width { get; set; }
+        public double? height { get; set; }
+        public double? minWidth { get; set; }
+        public double? maxWidth { get; set; }
+        public string? align { get; set; }  // "left" | "center" | "right" | "stretch"
+        public string? valign { get; set; } // "top" | "center" | "bottom" | "stretch"
+
+        // Appearance
+        public string? background { get; set; }
+        public string? borderColor { get; set; }
+        public double? borderThickness { get; set; }
+        public double? cornerRadius { get; set; }
+        public string? color { get; set; }
+        public double? fontSize { get; set; }
+        public string? fontFamily { get; set; }
+        public bool bold { get; set; }
+        public bool italic { get; set; }
+        public bool wrap { get; set; }
+        public bool muted { get; set; }
+        public double? opacity { get; set; }
+        public bool disabled { get; set; }
+
+        // Content & controls
+        public string? text { get; set; }
+        public string? label { get; set; }
+        public string? value { get; set; }
+        public string? placeholder { get; set; }
+        public string? tooltip { get; set; }
+        public bool readOnly { get; set; }
+        public string? inputType { get; set; } // "text" | "int" | "number"
+        public string? variant { get; set; }   // "primary" | "secondary" | "ghost" | "danger" | "accent"
+        public bool @checked { get; set; }
+        public bool listening { get; set; }
+        public bool blinking { get; set; }
+        public bool active { get; set; }
+        public string? dotColor { get; set; }
+        public string? icon { get; set; }
+        public List<string>? iconPaths { get; set; }
+        public string? iconColor { get; set; }
+        public double? iconStrokeWidth { get; set; }
+        public List<PluginUiOption>? options { get; set; }
+        public List<PluginUiNode>? children { get; set; }
+    }
+
     public class PluginRenderPayload
     {
         public string type { get; set; } = "render";
         public string style { get; set; } = "gray";
         public string? layout { get; set; }
+        public double? width { get; set; }
+        public PluginUiNode? ui { get; set; }
         public PluginSearchBarPayload? searchBar { get; set; }
         public PluginMediaPayload? mediaConfig { get; set; }
         public PluginDisplayPayload? display { get; set; }
@@ -81,12 +155,72 @@ namespace FuncOverlay.Core
         public List<PluginStatusItem> statusItems { get; set; } = new List<PluginStatusItem>();
     }
 
-    internal sealed class RunningPluginProcess : IDisposable
+    internal sealed class PluginAssemblyLoadContext : AssemblyLoadContext
+    {
+        private readonly AssemblyDependencyResolver _resolver;
+
+        public PluginAssemblyLoadContext(string pluginDllPath) : base(isCollectible: true)
+        {
+            _resolver = new AssemblyDependencyResolver(pluginDllPath);
+        }
+
+        protected override Assembly? Load(AssemblyName assemblyName)
+        {
+            // Keep shared SDK, host, and desktop runtime assemblies bound to Default context so IFuncOverlayPlugin identity matches
+            foreach (var loaded in Default.Assemblies)
+            {
+                if (string.Equals(loaded.GetName().Name, assemblyName.Name, StringComparison.OrdinalIgnoreCase))
+                {
+                    return null;
+                }
+            }
+
+            string? assemblyPath = _resolver.ResolveAssemblyToPath(assemblyName);
+            if (!string.IsNullOrEmpty(assemblyPath) && File.Exists(assemblyPath))
+            {
+                return LoadFromAssemblyPath(assemblyPath);
+            }
+            return null;
+        }
+
+        protected override IntPtr LoadUnmanagedDll(string unmanagedDllName)
+        {
+            string? libraryPath = _resolver.ResolveUnmanagedDllToPath(unmanagedDllName);
+            if (!string.IsNullOrEmpty(libraryPath) && File.Exists(libraryPath))
+            {
+                return LoadUnmanagedDllFromPath(libraryPath);
+            }
+            return IntPtr.Zero;
+        }
+    }
+
+    internal interface IRunningPluginHandle : IDisposable
+    {
+        PluginFolderItem Folder { get; }
+        bool IsAlive { get; }
+        void NotifyOverlayOpened();
+        void NotifyOverlayClosed();
+        void NotifySettingsUpdated();
+        bool SendAction(string actionId, string? query, double? value);
+        object? TryGetNativeView();
+        void StopAndDispose();
+    }
+
+    internal sealed class RunningPluginProcess : IRunningPluginHandle
     {
         public PluginFolderItem Folder { get; }
         public Process Process { get; }
         public CancellationTokenSource Cts { get; } = new CancellationTokenSource();
         public object WriteLock { get; } = new object();
+
+        public bool IsAlive
+        {
+            get
+            {
+                try { return !Process.HasExited; }
+                catch { return false; }
+            }
+        }
 
         public RunningPluginProcess(PluginFolderItem folder, Process process)
         {
@@ -114,11 +248,56 @@ namespace FuncOverlay.Core
             }
         }
 
+        public void NotifyOverlayOpened()
+        {
+            WriteJsonLine(new
+            {
+                @event = "overlay_opened",
+                pluginId = Folder.Metadata.id,
+                folder = Folder.FolderName,
+                settings = PluginManager.GetMergedSettings(Folder.Metadata)
+            });
+        }
+
+        public void NotifyOverlayClosed()
+        {
+            WriteJsonLine(new
+            {
+                @event = "overlay_closed",
+                pluginId = Folder.Metadata.id
+            });
+        }
+
+        public void NotifySettingsUpdated()
+        {
+            WriteJsonLine(new
+            {
+                @event = "settings_updated",
+                settings = PluginManager.GetMergedSettings(Folder.Metadata)
+            });
+        }
+
+        public bool SendAction(string actionId, string? query, double? value)
+        {
+            if (!IsAlive) return false;
+            var dict = new Dictionary<string, object?>
+            {
+                ["event"] = "ui_action",
+                ["action"] = actionId
+            };
+            if (query != null) dict["query"] = query;
+            if (value.HasValue) dict["value"] = value.Value;
+            return WriteJsonLine(dict);
+        }
+
+        public object? TryGetNativeView() => null;
+
         public void StopAndDispose()
         {
             try
             {
                 Cts.Cancel();
+                WriteJsonLine(new { @event = "plugin_unload" });
                 WriteJsonLine(new { @event = "overlay_closed" });
 
                 lock (WriteLock)
@@ -148,16 +327,310 @@ namespace FuncOverlay.Core
         }
     }
 
+    internal sealed class RunningCSharpPlugin : IRunningPluginHandle
+    {
+        public PluginFolderItem Folder { get; }
+        private readonly PluginAssemblyLoadContext _loadContext;
+        private readonly IFuncOverlayPlugin _instance;
+        private readonly IOverlayContext _context;
+        private readonly Action<string> _logError;
+        private bool _disposed;
+
+        public bool IsAlive => !_disposed;
+
+        public RunningCSharpPlugin(
+            PluginFolderItem folder,
+            PluginAssemblyLoadContext loadContext,
+            IFuncOverlayPlugin instance,
+            IOverlayContext context,
+            Action<string> logError)
+        {
+            Folder = folder;
+            _loadContext = loadContext;
+            _instance = instance;
+            _context = context;
+            _logError = logError;
+        }
+
+        public void NotifyOverlayOpened()
+        {
+            try
+            {
+                if (_instance is IFuncOverlayLifecyclePlugin lc)
+                {
+                    lc.OnHostEvent(new PluginHostEvent
+                    {
+                        EventName = "overlay_opened",
+                        Settings = PluginManager.GetMergedSettings(Folder.Metadata)
+                    });
+                }
+                _instance.OnRender();
+            }
+            catch (Exception ex)
+            {
+                _logError($"[{Folder.FolderName}] OnOverlayOpened error: {ex.Message}");
+            }
+        }
+
+        public void NotifyOverlayClosed()
+        {
+            try
+            {
+                if (_instance is IFuncOverlayLifecyclePlugin lc)
+                {
+                    lc.OnHostEvent(new PluginHostEvent
+                    {
+                        EventName = "overlay_closed",
+                        Settings = PluginManager.GetMergedSettings(Folder.Metadata)
+                    });
+                }
+            }
+            catch (Exception ex)
+            {
+                _logError($"[{Folder.FolderName}] OnOverlayClosed error: {ex.Message}");
+            }
+        }
+
+        public void NotifySettingsUpdated()
+        {
+            try
+            {
+                if (_instance is IFuncOverlayLifecyclePlugin lc)
+                {
+                    lc.OnHostEvent(new PluginHostEvent
+                    {
+                        EventName = "settings_updated",
+                        Settings = PluginManager.GetMergedSettings(Folder.Metadata)
+                    });
+                }
+            }
+            catch (Exception ex)
+            {
+                _logError($"[{Folder.FolderName}] OnSettingsUpdated error: {ex.Message}");
+            }
+        }
+
+        public bool SendAction(string actionId, string? query, double? value)
+        {
+            if (_disposed) return false;
+            try
+            {
+                if (_instance is IFuncOverlayLifecyclePlugin lc)
+                {
+                    lc.OnHostEvent(new PluginHostEvent
+                    {
+                        EventName = "ui_action",
+                        ActionId = actionId,
+                        Query = query,
+                        Value = value,
+                        Settings = PluginManager.GetMergedSettings(Folder.Metadata)
+                    });
+                    return true;
+                }
+                _instance.OnRender();
+                return true;
+            }
+            catch (Exception ex)
+            {
+                _logError($"[{Folder.FolderName}] ui_action('{actionId}') error: {ex.Message}");
+                return false;
+            }
+        }
+
+        public object? TryGetNativeView()
+        {
+            try
+            {
+                if (_instance is IFuncOverlayLifecyclePlugin lc)
+                {
+                    return lc.CreateWidgetView(_context);
+                }
+            }
+            catch (Exception ex)
+            {
+                _logError($"[{Folder.FolderName}] CreateWidgetView error: {ex.Message}");
+            }
+            return null;
+        }
+
+        public void StopAndDispose()
+        {
+            if (_disposed) return;
+            _disposed = true;
+            try
+            {
+                if (_instance is IFuncOverlayLifecyclePlugin lc)
+                {
+                    lc.OnHostEvent(new PluginHostEvent { EventName = "plugin_unload" });
+                }
+            }
+            catch { }
+
+            try
+            {
+                _instance.OnUnload();
+            }
+            catch (Exception ex)
+            {
+                _logError($"[{Folder.FolderName}] OnUnload error: {ex.Message}");
+            }
+
+            try
+            {
+                _loadContext.Unload();
+            }
+            catch { }
+        }
+
+        public void Dispose() => StopAndDispose();
+    }
+
+    internal sealed class HostOverlayContext : IOverlayContext
+    {
+        private readonly PluginFolderItem _folder;
+        private readonly Dispatcher _dispatcher;
+        private readonly PluginIntentRouter _intentRouter;
+        private readonly Func<PluginManager?> _getPluginManager;
+        private readonly Func<bool> _getOverlayVisible;
+        private readonly Func<IntPtr> _getOverlayHwnd;
+        private readonly Action _requestReposition;
+        private readonly Action _syncSettingsUi;
+        private readonly Action<string, PluginRenderPayload> _emitRender;
+        private readonly Action<string> _log;
+
+        public string PluginDirectory => _folder.FolderPath;
+        public string PluginId => _folder.Metadata.id;
+        public string FolderName => _folder.FolderName;
+        public bool IsOverlayVisible => _getOverlayVisible();
+        public IntPtr OverlayWindowHandle => _getOverlayHwnd();
+        public Dispatcher UiDispatcher => _dispatcher;
+
+        public HostOverlayContext(
+            PluginFolderItem folder,
+            Dispatcher dispatcher,
+            PluginIntentRouter intentRouter,
+            Func<PluginManager?> getPluginManager,
+            Func<bool> getOverlayVisible,
+            Func<IntPtr> getOverlayHwnd,
+            Action requestReposition,
+            Action syncSettingsUi,
+            Action<string, PluginRenderPayload> emitRender,
+            Action<string> log)
+        {
+            _folder = folder;
+            _dispatcher = dispatcher;
+            _intentRouter = intentRouter;
+            _getPluginManager = getPluginManager;
+            _getOverlayVisible = getOverlayVisible;
+            _getOverlayHwnd = getOverlayHwnd;
+            _requestReposition = requestReposition;
+            _syncSettingsUi = syncSettingsUi;
+            _emitRender = emitRender;
+            _log = log;
+        }
+
+        public IReadOnlyDictionary<string, object?> GetSettings()
+        {
+            return PluginManager.GetMergedSettings(_folder.Metadata);
+        }
+
+        public bool UpdateSetting(string key, object? value)
+        {
+            var pm = _getPluginManager();
+            if (pm == null) return false;
+            bool ok = pm.UpdatePluginSetting(_folder.FolderName, key, value);
+            if (ok)
+            {
+                _ = _dispatcher.InvokeAsync(_syncSettingsUi);
+            }
+            return ok;
+        }
+
+        public bool UpdateSettings(IReadOnlyDictionary<string, object?> updates)
+        {
+            var pm = _getPluginManager();
+            if (pm == null) return false;
+            bool ok = pm.UpdatePluginSettings(_folder.FolderName, updates);
+            if (ok)
+            {
+                _ = _dispatcher.InvokeAsync(_syncSettingsUi);
+            }
+            return ok;
+        }
+
+        public void SendRenderJson(string renderJson)
+        {
+            if (string.IsNullOrWhiteSpace(renderJson)) return;
+            try
+            {
+                var payload = JsonSerializer.Deserialize<PluginRenderPayload>(renderJson, new JsonSerializerOptions
+                {
+                    PropertyNameCaseInsensitive = true
+                });
+                if (payload != null)
+                {
+                    _ = _dispatcher.InvokeAsync(() => _emitRender(_folder.Metadata.id, payload));
+                }
+            }
+            catch (Exception ex)
+            {
+                Log($"SendRenderJson error: {ex.Message}");
+            }
+        }
+
+        public void InvokeIntent(string intentName, string? dataJson = null)
+        {
+            if (string.IsNullOrWhiteSpace(intentName)) return;
+            try
+            {
+                JsonElement? dataEl = null;
+                if (!string.IsNullOrWhiteSpace(dataJson))
+                {
+                    using JsonDocument doc = JsonDocument.Parse(dataJson);
+                    dataEl = doc.RootElement.Clone();
+                }
+                _ = _dispatcher.InvokeAsync(() => _intentRouter.Dispatch(intentName, dataEl, _folder));
+            }
+            catch (Exception ex)
+            {
+                Log($"InvokeIntent('{intentName}') error: {ex.Message}");
+            }
+        }
+
+        public void ShowToast(string message, int durationMs = 2500)
+        {
+            string payload = JsonSerializer.Serialize(new { message, durationMs });
+            InvokeIntent("app.toast", payload);
+        }
+
+        public void RequestReposition()
+        {
+            _ = _dispatcher.InvokeAsync(_requestReposition);
+        }
+
+        public void Log(string message)
+        {
+            _log($"[{_folder.FolderName}] {message}");
+        }
+    }
+
     /// <summary>
-    /// Manages live Python plugin child processes strictly while FuncOverlay is open.
-    /// When the overlay closes, all plugin processes are terminated so zero plugins run in the background.
+    /// Universal Plugin Runtime supporting both Python (main.py) and C# (.NET 8 plugin.dll) plugins.
+    /// Standard plugins run while FuncOverlay is open; plugins with metadata.json keepAlive=true
+    /// remain active in the background while enabled so global hooks/workers continue functioning.
     /// </summary>
     public class PluginHostService : IDisposable
     {
         private readonly Dispatcher _dispatcher;
         private readonly PluginIntentRouter _intentRouter;
-        private readonly ConcurrentDictionary<string, RunningPluginProcess> _running =
-            new ConcurrentDictionary<string, RunningPluginProcess>(StringComparer.OrdinalIgnoreCase);
+        private readonly ConcurrentDictionary<string, IRunningPluginHandle> _running =
+            new ConcurrentDictionary<string, IRunningPluginHandle>(StringComparer.OrdinalIgnoreCase);
+
+        private PluginManager? _pluginManager;
+        private Func<bool> _getOverlayVisible = () => false;
+        private Func<IntPtr> _getOverlayHwnd = () => IntPtr.Zero;
+        private Action _requestReposition = () => { };
+        private Action _syncSettingsUi = () => { };
 
         private string? _cachedPythonExe;
         private string? _cachedPythonPrefixArgs;
@@ -174,34 +647,200 @@ namespace FuncOverlay.Core
             _intentRouter = intentRouter;
         }
 
-        public void StartAllForOpenOverlay(IEnumerable<PluginFolderItem> folders)
+        public void AttachHost(
+            PluginManager pluginManager,
+            Func<bool> getOverlayVisible,
+            Func<IntPtr> getOverlayHwnd,
+            Action requestReposition,
+            Action syncSettingsUi)
         {
-            foreach (var folder in folders)
+            _pluginManager = pluginManager;
+            _getOverlayVisible = getOverlayVisible;
+            _getOverlayHwnd = getOverlayHwnd;
+            _requestReposition = requestReposition;
+            _syncSettingsUi = syncSettingsUi;
+        }
+
+        public object? TryGetNativePluginView(string pluginId)
+        {
+            if (_running.TryGetValue(pluginId, out IRunningPluginHandle? handle) && handle.IsAlive)
             {
-                if (!folder.Metadata.enabled) continue;
+                return handle.TryGetNativeView();
+            }
+            return null;
+        }
 
-                string entryPoint = folder.Metadata.entryPoint ?? string.Empty;
-                bool isPython = string.Equals(folder.Metadata.language, "python", StringComparison.OrdinalIgnoreCase) ||
-                                entryPoint.EndsWith(".py", StringComparison.OrdinalIgnoreCase);
-                if (!isPython) continue;
+        public void SyncKeepAlivePlugins(IEnumerable<PluginFolderItem> folders)
+        {
+            var enabledIds = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            var folderList = folders.ToList();
 
-                string scriptPath = Path.Combine(folder.FolderPath, entryPoint);
-                if (!File.Exists(scriptPath)) continue;
-
-                if (_running.TryGetValue(folder.Metadata.id, out RunningPluginProcess? existing))
+            foreach (var f in folderList)
+            {
+                if (f.Metadata.enabled)
                 {
-                    if (!existing.Process.HasExited) continue;
-                    if (_running.TryRemove(folder.Metadata.id, out RunningPluginProcess? dead))
+                    enabledIds.Add(f.Metadata.id);
+                }
+            }
+
+            // Unload any running plugin that was disabled, uninstalled, or lost keepAlive when overlay closed
+            foreach (string runningId in _running.Keys.ToList())
+            {
+                var matched = folderList.FirstOrDefault(f => string.Equals(f.Metadata.id, runningId, StringComparison.OrdinalIgnoreCase));
+                bool shouldStay = matched != null && matched.Metadata.enabled &&
+                    (matched.Metadata.keepAlive || _getOverlayVisible());
+
+                if (!shouldStay && _running.TryRemove(runningId, out IRunningPluginHandle? stale))
+                {
+                    stale.StopAndDispose();
+                }
+            }
+
+            // Ensure all enabled keepAlive plugins are running immediately (even when overlay is closed)
+            foreach (var folder in folderList)
+            {
+                if (!folder.Metadata.enabled || !folder.Metadata.keepAlive) continue;
+
+                if (_running.TryGetValue(folder.Metadata.id, out IRunningPluginHandle? existing))
+                {
+                    if (existing.IsAlive) continue;
+                    if (_running.TryRemove(folder.Metadata.id, out IRunningPluginHandle? dead))
                     {
                         dead.StopAndDispose();
                     }
                 }
 
-                StartPythonPlugin(folder, scriptPath);
+                StartPluginInternal(folder, notifyOpenIfStarted: _getOverlayVisible());
             }
         }
 
-        private void StartPythonPlugin(PluginFolderItem folder, string scriptPath)
+        public void StartAllForOpenOverlay(IEnumerable<PluginFolderItem> folders)
+        {
+            var folderList = folders.ToList();
+            SyncKeepAlivePlugins(folderList);
+
+            foreach (var folder in folderList)
+            {
+                if (!folder.Metadata.enabled) continue;
+
+                if (_running.TryGetValue(folder.Metadata.id, out IRunningPluginHandle? existing))
+                {
+                    if (existing.IsAlive)
+                    {
+                        existing.NotifyOverlayOpened();
+                        continue;
+                    }
+                    if (_running.TryRemove(folder.Metadata.id, out IRunningPluginHandle? dead))
+                    {
+                        dead.StopAndDispose();
+                    }
+                }
+
+                StartPluginInternal(folder, notifyOpenIfStarted: true);
+            }
+        }
+
+        private void StartPluginInternal(PluginFolderItem folder, bool notifyOpenIfStarted)
+        {
+            string entryPoint = (folder.Metadata.entryPoint ?? string.Empty).Trim();
+            string lang = (folder.Metadata.language ?? string.Empty).Trim().ToLowerInvariant();
+
+            bool isCSharp = lang == "csharp" || lang == "c#" ||
+                            entryPoint.EndsWith(".dll", StringComparison.OrdinalIgnoreCase);
+
+            if (isCSharp)
+            {
+                string dllPath = Path.Combine(folder.FolderPath, string.IsNullOrEmpty(entryPoint) ? "plugin.dll" : entryPoint);
+                if (File.Exists(dllPath))
+                {
+                    StartCSharpPlugin(folder, dllPath, notifyOpenIfStarted);
+                }
+                else
+                {
+                    LogHostDiagnostic($"[{folder.FolderName}] C# entryPoint not found: {dllPath}");
+                }
+                return;
+            }
+
+            bool isPython = lang == "python" || entryPoint.EndsWith(".py", StringComparison.OrdinalIgnoreCase);
+            if (!isPython) return;
+
+            string scriptPath = Path.Combine(folder.FolderPath, string.IsNullOrEmpty(entryPoint) ? "main.py" : entryPoint);
+            if (!File.Exists(scriptPath)) return;
+
+            StartPythonPlugin(folder, scriptPath, notifyOpenIfStarted);
+        }
+
+        private void StartCSharpPlugin(PluginFolderItem folder, string dllPath, bool notifyOpenIfStarted)
+        {
+            try
+            {
+                var loadCtx = new PluginAssemblyLoadContext(dllPath);
+                Assembly pluginAsm = loadCtx.LoadFromAssemblyPath(dllPath);
+
+                Type? pluginType = pluginAsm
+                    .GetTypes()
+                    .FirstOrDefault(t =>
+                        !t.IsAbstract &&
+                        !t.IsInterface &&
+                        typeof(IFuncOverlayPlugin).IsAssignableFrom(t));
+
+                if (pluginType == null)
+                {
+                    loadCtx.Unload();
+                    LastStartupIssue = $"No IFuncOverlayPlugin class found in {Path.GetFileName(dllPath)}";
+                    LogHostDiagnostic($"[{folder.FolderName}] {LastStartupIssue}");
+                    return;
+                }
+
+                if (Activator.CreateInstance(pluginType) is not IFuncOverlayPlugin instance)
+                {
+                    loadCtx.Unload();
+                    LastStartupIssue = $"Could not instantiate {pluginType.FullName}";
+                    LogHostDiagnostic($"[{folder.FolderName}] {LastStartupIssue}");
+                    return;
+                }
+
+                var hostCtx = new HostOverlayContext(
+                    folder: folder,
+                    dispatcher: _dispatcher,
+                    intentRouter: _intentRouter,
+                    getPluginManager: () => _pluginManager,
+                    getOverlayVisible: _getOverlayVisible,
+                    getOverlayHwnd: _getOverlayHwnd,
+                    requestReposition: _requestReposition,
+                    syncSettingsUi: _syncSettingsUi,
+                    emitRender: (id, payload) => PluginRenderReceived?.Invoke(id, payload),
+                    log: LogHostDiagnostic);
+
+                var handle = new RunningCSharpPlugin(folder, loadCtx, instance, hostCtx, LogHostDiagnostic);
+                if (!_running.TryAdd(folder.Metadata.id, handle))
+                {
+                    handle.StopAndDispose();
+                    return;
+                }
+
+                LastStartupIssue = string.Empty;
+                instance.OnLoad(hostCtx);
+
+                if (notifyOpenIfStarted)
+                {
+                    handle.NotifyOverlayOpened();
+                }
+                else
+                {
+                    instance.OnRender();
+                }
+            }
+            catch (Exception ex)
+            {
+                LastStartupIssue = ex.InnerException?.Message ?? ex.Message;
+                LogHostDiagnostic($"[{folder.FolderName}] C# plugin load failed: {ex}");
+                _ = _dispatcher.InvokeAsync(() => PluginHostNotice?.Invoke($"{folder.Metadata.name}: {LastStartupIssue}"));
+            }
+        }
+
+        private void StartPythonPlugin(PluginFolderItem folder, string scriptPath, bool notifyOpenIfStarted)
         {
             Process? proc = TrySpawnPython(scriptPath, folder.FolderPath);
             if (proc == null)
@@ -211,7 +850,7 @@ namespace FuncOverlay.Core
                 if (!_reportedMissingPython)
                 {
                     _reportedMissingPython = true;
-                    _dispatcher.InvokeAsync(() => PluginHostNotice?.Invoke(LastStartupIssue));
+                    _ = _dispatcher.InvokeAsync(() => PluginHostNotice?.Invoke(LastStartupIssue));
                 }
                 return;
             }
@@ -224,18 +863,13 @@ namespace FuncOverlay.Core
                 return;
             }
 
-            // Start asynchronous stdout & stderr readers
             _ = Task.Run(() => ReadStdoutLoopAsync(runner), runner.Cts.Token);
             _ = Task.Run(() => ReadStderrLoopAsync(runner), runner.Cts.Token);
 
-            // Send initial open handshake with current plugin settings
-            runner.WriteJsonLine(new
+            if (notifyOpenIfStarted)
             {
-                @event = "overlay_opened",
-                pluginId = folder.Metadata.id,
-                folder = folder.FolderName,
-                settings = PluginManager.GetMergedSettings(folder.Metadata)
-            });
+                runner.NotifyOverlayOpened();
+            }
         }
 
         private Process? TrySpawnPython(string scriptPath, string workingDir)
@@ -250,7 +884,6 @@ namespace FuncOverlay.Core
                 Process? p = LaunchPythonWithExecutable(_cachedPythonExe, _cachedPythonPrefixArgs ?? string.Empty, scriptPath, workingDir);
                 if (p != null) return p;
 
-                // Cached executable failed (e.g., removed), clear cache and re-probe once
                 _cachedPythonExe = null;
                 _cachedPythonPrefixArgs = null;
                 ResolveWorkingPython(out _cachedPythonExe, out _cachedPythonPrefixArgs);
@@ -303,14 +936,12 @@ namespace FuncOverlay.Core
 
             var candidates = new List<(string exe, string prefix)>();
 
-            // 1. Windows Python Launcher (py.exe) - ignores Store stub and picks real Python 3
             string windowsPy = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.Windows), "py.exe");
             if (File.Exists(windowsPy))
             {
                 candidates.Add((windowsPy, "-3"));
             }
 
-            // 2. Scan PATH entries while explicitly skipping the Microsoft Store WindowsApps stub
             string pathEnv = Environment.GetEnvironmentVariable("PATH") ?? string.Empty;
             foreach (string rawDir in pathEnv.Split(Path.PathSeparator, StringSplitOptions.RemoveEmptyEntries))
             {
@@ -328,7 +959,6 @@ namespace FuncOverlay.Core
                 }
             }
 
-            // 3. Common Windows Python installation directories (even when not added to PATH)
             var searchRoots = new List<string>
             {
                 Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "Programs", "Python"),
@@ -356,12 +986,10 @@ namespace FuncOverlay.Core
                 catch { }
             }
 
-            // 4. Generic fallback names
             candidates.Add(("py", "-3"));
             candidates.Add(("python3", ""));
             candidates.Add(("python", ""));
 
-            // Verify first working Python 3 interpreter cleanly (rejects Store alias / broken shims)
             var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
             foreach (var (exe, prefix) in candidates)
             {
@@ -492,7 +1120,7 @@ namespace FuncOverlay.Core
                     });
                     if (payload != null)
                     {
-                        _dispatcher.InvokeAsync(() => PluginRenderReceived?.Invoke(caller.Metadata.id, payload));
+                        _ = _dispatcher.InvokeAsync(() => PluginRenderReceived?.Invoke(caller.Metadata.id, payload));
                     }
                 }
                 else if (string.Equals(msgType, "intent", StringComparison.OrdinalIgnoreCase))
@@ -507,7 +1135,7 @@ namespace FuncOverlay.Core
                         dataClone = dataEl.Clone();
                     }
 
-                    _dispatcher.InvokeAsync(() => _intentRouter.Dispatch(intentName, dataClone, caller));
+                    _ = _dispatcher.InvokeAsync(() => _intentRouter.Dispatch(intentName, dataClone, caller));
                 }
             }
             catch (Exception ex)
@@ -518,50 +1146,53 @@ namespace FuncOverlay.Core
 
         public bool SendAction(string pluginId, string actionId, string? query = null, double? value = null)
         {
-            if (_running.TryGetValue(pluginId, out RunningPluginProcess? runner))
+            if (_running.TryGetValue(pluginId, out IRunningPluginHandle? handle) && handle.IsAlive)
             {
-                if (!runner.Process.HasExited)
-                {
-                    var dict = new Dictionary<string, object?>
-                    {
-                        ["event"] = "ui_action",
-                        ["action"] = actionId
-                    };
-                    if (query != null) dict["query"] = query;
-                    if (value.HasValue) dict["value"] = value.Value;
-                    return runner.WriteJsonLine(dict);
-                }
+                return handle.SendAction(actionId, query, value);
             }
             return false;
         }
 
         public void NotifySettingsUpdated(PluginFolderItem folder)
         {
-            if (_running.TryGetValue(folder.Metadata.id, out RunningPluginProcess? runner) && !runner.Process.HasExited)
+            if (_running.TryGetValue(folder.Metadata.id, out IRunningPluginHandle? handle) && handle.IsAlive)
             {
-                runner.WriteJsonLine(new
-                {
-                    @event = "settings_updated",
-                    settings = PluginManager.GetMergedSettings(folder.Metadata)
-                });
+                handle.NotifySettingsUpdated();
             }
         }
 
         public void StopAllOnOverlayClosed()
         {
-            var keys = new List<string>(_running.Keys);
-            foreach (string key in keys)
+            foreach (string key in _running.Keys.ToList())
             {
-                if (_running.TryRemove(key, out RunningPluginProcess? runner))
+                if (_running.TryGetValue(key, out IRunningPluginHandle? handle))
                 {
-                    runner.StopAndDispose();
+                    if (handle.Folder.Metadata.keepAlive && handle.Folder.Metadata.enabled)
+                    {
+                        handle.NotifyOverlayClosed();
+                    }
+                    else if (_running.TryRemove(key, out IRunningPluginHandle? transient))
+                    {
+                        transient.StopAndDispose();
+                    }
+                }
+            }
+        }
+
+        public void StopAllPlugins()
+        {
+            foreach (string key in _running.Keys.ToList())
+            {
+                if (_running.TryRemove(key, out IRunningPluginHandle? handle))
+                {
+                    handle.StopAndDispose();
                 }
             }
         }
 
         public void Dispose()
         {
-            StopAllOnOverlayClosed();
+            StopAllPlugins();
         }
     }
 }

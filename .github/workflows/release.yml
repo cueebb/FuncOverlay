@@ -69,6 +69,25 @@ jobs:
         run: |
           & "C:\Program Files (x86)\NSIS\makensis.exe" installer/FuncOverlay.nsi
 
+      - name: Compile C# Plugins (Release)
+        shell: pwsh
+        run: |
+          if (Test-Path "plugins") {
+            Get-ChildItem -Path "plugins" -Directory | ForEach-Object {
+              $folder = $_
+              $csproj = Get-ChildItem -Path $folder.FullName -Filter "*.csproj" -File | Select-Object -First 1
+              if ($csproj) {
+                $buildOut = Join-Path $env:RUNNER_TEMP "funcoverlay_plugin_build\$($folder.Name)"
+                if (Test-Path $buildOut) { Remove-Item -Path $buildOut -Recurse -Force }
+                Write-Host "Building C# plugin '$($folder.Name)' -> $($csproj.Name)"
+                dotnet build $csproj.FullName -c Release -o $buildOut
+                if ($LASTEXITCODE -ne 0) {
+                  throw "Failed building C# plugin $($csproj.FullName)"
+                }
+              }
+            }
+          }
+
       - name: Package Installer & Plugins Into Release Zip Archives
         shell: pwsh
         run: |
@@ -107,17 +126,36 @@ jobs:
               }
               New-Item -ItemType Directory -Force -Path $stagingDir | Out-Null
 
-              # Copy plugin files excluding build/cache/debug log artifacts
+              # Copy plugin files excluding build/cache/C# source artifacts
               Get-ChildItem -Path $folder.FullName -Force | Where-Object {
                 $_.Name -ne "__pycache__" -and
+                $_.Name -ne "bin" -and
+                $_.Name -ne "obj" -and
                 $_.Extension -ne ".pyc" -and
-                $_.Extension -ne ".log"
+                $_.Extension -ne ".log" -and
+                $_.Extension -ne ".cs" -and
+                $_.Extension -ne ".csproj" -and
+                $_.Extension -ne ".user" -and
+                $_.Extension -ne ".pdb"
               } | ForEach-Object {
                 Copy-Item -Path $_.FullName -Destination $stagingDir -Recurse -Force
               }
 
-              Get-ChildItem -Path $stagingDir -Recurse -Directory -Filter "__pycache__" | Remove-Item -Recurse -Force
-              Get-ChildItem -Path $stagingDir -Recurse -File -Include "*.pyc", "*.log" | Remove-Item -Force
+              # Copy compiled C# plugin runtime assemblies if built
+              $builtOut = Join-Path $env:RUNNER_TEMP "funcoverlay_plugin_build\$($folder.Name)"
+              if (Test-Path $builtOut) {
+                Get-ChildItem -Path $builtOut -File | Where-Object {
+                  $_.Name -notlike "FuncOverlay.*" -and
+                  $_.Extension -ne ".pdb"
+                } | ForEach-Object {
+                  Copy-Item -Path $_.FullName -Destination $stagingDir -Force
+                }
+              }
+
+              Get-ChildItem -Path $stagingDir -Recurse -Directory | Where-Object {
+                $_.Name -in @("__pycache__", "bin", "obj")
+              } | Remove-Item -Recurse -Force
+              Get-ChildItem -Path $stagingDir -Recurse -File -Include "*.pyc", "*.log", "*.pdb" | Remove-Item -Force
 
               Compress-Archive -Path (Join-Path $stagingDir "*") -DestinationPath $destZip -Force
               Write-Host "Packaged plugin '$($folder.Name)' -> $destZip"

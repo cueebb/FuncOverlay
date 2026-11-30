@@ -550,7 +550,6 @@ namespace FuncOverlay.Plugins.Autoclicker
             cpsCol.Children.Add(MakeSectionLabel("CPS", new Thickness(0, 0, 0, 6)));
 
             _cpsInput = CreateCpsInputBox();
-            _cpsInput.Margin = new Thickness(0, 0, 0, 6);
             // Wrap textbox inside styled Border
             var cpsBoxBorder = WrapCpsInputBorder(_cpsInput);
             cpsBoxBorder.Margin = new Thickness(0, 0, 0, 6);
@@ -1698,7 +1697,7 @@ namespace FuncOverlay.Plugins.Autoclicker
             };
         }
 
-        private static UIElement CreateChevronDown(Brush stroke)
+        private static FrameworkElement CreateChevronDown(Brush stroke)
         {
             var vb = new Viewbox
             {

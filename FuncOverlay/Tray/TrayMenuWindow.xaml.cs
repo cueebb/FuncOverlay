@@ -122,7 +122,7 @@ namespace FuncOverlay.Tray
             System.Windows.Point dipCursor = transform.Transform(new System.Windows.Point(cursorPt.X, cursorPt.Y));
             Rect workArea = SystemParameters.WorkArea;
 
-            double menuW = this.ActualWidth > 0 ? this.ActualWidth : 280;
+            double menuW = this.ActualWidth > 0 ? this.ActualWidth : 296;
             double menuH = this.ActualHeight > 0 ? this.ActualHeight : 290;
 
             double left = dipCursor.X - menuW + 24;

@@ -166,12 +166,27 @@ namespace FuncOverlay.Core
 
         protected override Assembly? Load(AssemblyName assemblyName)
         {
-            // Keep shared SDK, host, and desktop runtime assemblies bound to Default context so IFuncOverlayPlugin identity matches
-            foreach (var loaded in Default.Assemblies)
+            string? name = assemblyName.Name;
+            if (!string.IsNullOrEmpty(name))
             {
-                if (string.Equals(loaded.GetName().Name, assemblyName.Name, StringComparison.OrdinalIgnoreCase))
+                // Always share FuncOverlay host/SDK and WPF/desktop/system assemblies with Default context
+                if (string.Equals(name, "FuncOverlay", StringComparison.OrdinalIgnoreCase) ||
+                    name.StartsWith("System.", StringComparison.OrdinalIgnoreCase) ||
+                    name.StartsWith("Microsoft.", StringComparison.OrdinalIgnoreCase) ||
+                    string.Equals(name, "WindowsBase", StringComparison.OrdinalIgnoreCase) ||
+                    string.Equals(name, "PresentationCore", StringComparison.OrdinalIgnoreCase) ||
+                    string.Equals(name, "PresentationFramework", StringComparison.OrdinalIgnoreCase) ||
+                    string.Equals(name, "netstandard", StringComparison.OrdinalIgnoreCase))
                 {
                     return null;
+                }
+
+                foreach (var loaded in Default.Assemblies)
+                {
+                    if (string.Equals(loaded.GetName().Name, name, StringComparison.OrdinalIgnoreCase))
+                    {
+                        return null;
+                    }
                 }
             }
 
@@ -498,6 +513,8 @@ namespace FuncOverlay.Core
         private readonly Action<string, PluginRenderPayload> _emitRender;
         private readonly Action<string> _log;
 
+        private readonly Action<string, string>? _emitStartupError;
+
         public string PluginDirectory => _folder.FolderPath;
         public string PluginId => _folder.Metadata.id;
         public string FolderName => _folder.FolderName;
@@ -515,7 +532,8 @@ namespace FuncOverlay.Core
             Action requestReposition,
             Action syncSettingsUi,
             Action<string, PluginRenderPayload> emitRender,
-            Action<string> log)
+            Action<string> log,
+            Action<string, string>? emitStartupError = null)
         {
             _folder = folder;
             _dispatcher = dispatcher;
@@ -527,6 +545,7 @@ namespace FuncOverlay.Core
             _syncSettingsUi = syncSettingsUi;
             _emitRender = emitRender;
             _log = log;
+            _emitStartupError = emitStartupError;
         }
 
         public IReadOnlyDictionary<string, object?> GetSettings()
@@ -574,7 +593,9 @@ namespace FuncOverlay.Core
             }
             catch (Exception ex)
             {
+                string err = $"UI render error: {ex.Message}";
                 Log($"SendRenderJson error: {ex.Message}");
+                _emitStartupError?.Invoke(_folder.Metadata.id, err);
             }
         }
 
@@ -625,6 +646,8 @@ namespace FuncOverlay.Core
         private readonly PluginIntentRouter _intentRouter;
         private readonly ConcurrentDictionary<string, IRunningPluginHandle> _running =
             new ConcurrentDictionary<string, IRunningPluginHandle>(StringComparer.OrdinalIgnoreCase);
+        private readonly ConcurrentDictionary<string, string> _startupErrors =
+            new ConcurrentDictionary<string, string>(StringComparer.OrdinalIgnoreCase);
 
         private PluginManager? _pluginManager;
         private Func<bool> _getOverlayVisible = () => false;
@@ -638,8 +661,14 @@ namespace FuncOverlay.Core
 
         public event Action<string, PluginRenderPayload>? PluginRenderReceived;
         public event Action<string>? PluginHostNotice;
+        public event Action<string, string>? PluginStartupError;
 
         public string LastStartupIssue { get; private set; } = string.Empty;
+
+        public string? GetStartupError(string pluginId)
+        {
+            return _startupErrors.TryGetValue(pluginId, out string? err) ? err : null;
+        }
 
         public PluginHostService(Dispatcher dispatcher, PluginIntentRouter intentRouter)
         {
@@ -740,8 +769,24 @@ namespace FuncOverlay.Core
             }
         }
 
+        private void RecordStartupError(PluginFolderItem folder, string issue, Exception? ex = null)
+        {
+            LastStartupIssue = issue;
+            _startupErrors[folder.Metadata.id] = issue;
+            LogHostDiagnostic(ex != null
+                ? $"[{folder.FolderName}] {issue}: {ex}"
+                : $"[{folder.FolderName}] {issue}");
+            _ = _dispatcher.InvokeAsync(() =>
+            {
+                PluginStartupError?.Invoke(folder.Metadata.id, issue);
+                PluginHostNotice?.Invoke($"{folder.Metadata.name}: {issue}");
+            });
+        }
+
         private void StartPluginInternal(PluginFolderItem folder, bool notifyOpenIfStarted)
         {
+            _startupErrors.TryRemove(folder.Metadata.id, out _);
+
             string entryPoint = (folder.Metadata.entryPoint ?? string.Empty).Trim();
             string lang = (folder.Metadata.language ?? string.Empty).Trim().ToLowerInvariant();
 
@@ -750,14 +795,15 @@ namespace FuncOverlay.Core
 
             if (isCSharp)
             {
-                string dllPath = Path.Combine(folder.FolderPath, string.IsNullOrEmpty(entryPoint) ? "plugin.dll" : entryPoint);
+                string dllName = string.IsNullOrEmpty(entryPoint) ? "plugin.dll" : entryPoint;
+                string dllPath = Path.Combine(folder.FolderPath, dllName);
                 if (File.Exists(dllPath))
                 {
                     StartCSharpPlugin(folder, dllPath, notifyOpenIfStarted);
                 }
                 else
                 {
-                    LogHostDiagnostic($"[{folder.FolderName}] C# entryPoint not found: {dllPath}");
+                    RecordStartupError(folder, $"Missing {dllName} in plugin folder (install compiled plugin .zip from Releases).");
                 }
                 return;
             }
@@ -766,7 +812,11 @@ namespace FuncOverlay.Core
             if (!isPython) return;
 
             string scriptPath = Path.Combine(folder.FolderPath, string.IsNullOrEmpty(entryPoint) ? "main.py" : entryPoint);
-            if (!File.Exists(scriptPath)) return;
+            if (!File.Exists(scriptPath))
+            {
+                RecordStartupError(folder, $"Missing {Path.GetFileName(scriptPath)} in plugin folder.");
+                return;
+            }
 
             StartPythonPlugin(folder, scriptPath, notifyOpenIfStarted);
         }
@@ -788,16 +838,14 @@ namespace FuncOverlay.Core
                 if (pluginType == null)
                 {
                     loadCtx.Unload();
-                    LastStartupIssue = $"No IFuncOverlayPlugin class found in {Path.GetFileName(dllPath)}";
-                    LogHostDiagnostic($"[{folder.FolderName}] {LastStartupIssue}");
+                    RecordStartupError(folder, $"No IFuncOverlayPlugin class found in {Path.GetFileName(dllPath)}.");
                     return;
                 }
 
                 if (Activator.CreateInstance(pluginType) is not IFuncOverlayPlugin instance)
                 {
                     loadCtx.Unload();
-                    LastStartupIssue = $"Could not instantiate {pluginType.FullName}";
-                    LogHostDiagnostic($"[{folder.FolderName}] {LastStartupIssue}");
+                    RecordStartupError(folder, $"Could not instantiate {pluginType.FullName}.");
                     return;
                 }
 
@@ -810,8 +858,13 @@ namespace FuncOverlay.Core
                     getOverlayHwnd: _getOverlayHwnd,
                     requestReposition: _requestReposition,
                     syncSettingsUi: _syncSettingsUi,
-                    emitRender: (id, payload) => PluginRenderReceived?.Invoke(id, payload),
-                    log: LogHostDiagnostic);
+                    emitRender: (id, payload) =>
+                    {
+                        _startupErrors.TryRemove(id, out _);
+                        PluginRenderReceived?.Invoke(id, payload);
+                    },
+                    log: LogHostDiagnostic,
+                    emitStartupError: (id, err) => RecordStartupError(folder, err));
 
                 var handle = new RunningCSharpPlugin(folder, loadCtx, instance, hostCtx, LogHostDiagnostic);
                 if (!_running.TryAdd(folder.Metadata.id, handle))
@@ -821,6 +874,7 @@ namespace FuncOverlay.Core
                 }
 
                 LastStartupIssue = string.Empty;
+                _startupErrors.TryRemove(folder.Metadata.id, out _);
                 instance.OnLoad(hostCtx);
 
                 if (notifyOpenIfStarted)
@@ -834,9 +888,8 @@ namespace FuncOverlay.Core
             }
             catch (Exception ex)
             {
-                LastStartupIssue = ex.InnerException?.Message ?? ex.Message;
-                LogHostDiagnostic($"[{folder.FolderName}] C# plugin load failed: {ex}");
-                _ = _dispatcher.InvokeAsync(() => PluginHostNotice?.Invoke($"{folder.Metadata.name}: {LastStartupIssue}"));
+                string issue = ex.InnerException?.Message ?? ex.Message;
+                RecordStartupError(folder, $"C# load error: {issue}", ex);
             }
         }
 

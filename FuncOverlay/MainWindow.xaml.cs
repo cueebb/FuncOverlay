@@ -132,6 +132,7 @@ namespace FuncOverlay
             _mediaSessionService = new MediaSessionService(this.Dispatcher);
             _mediaSessionService.SnapshotUpdated += OnMediaSnapshotUpdated;
             _pluginHostService.PluginRenderReceived += OnPluginRenderReceived;
+            _pluginHostService.PluginStartupError += OnPluginStartupError;
             _pluginHostService.PluginHostNotice += msg => ShowOverlayToast(msg, 4500);
 
             _overlayToastTimer = new DispatcherTimer();
@@ -1055,6 +1056,56 @@ namespace FuncOverlay
             return ((int)Math.Round(x), (int)Math.Round(y));
         }
 
+        private void OnPluginStartupError(string pluginId, string error)
+        {
+            if (!_latestPayloads.ContainsKey(pluginId) &&
+                _pluginCards.TryGetValue(pluginId, out var cardEntry) &&
+                _dynamicBodyContainers.TryGetValue(pluginId, out Border? bodyHost))
+            {
+                bodyHost.Child = BuildFallbackPluginBody(cardEntry.Folder.Metadata, error);
+                Dispatcher.BeginInvoke(DispatcherPriority.Loaded, new Action(RepositionAllWidgets));
+            }
+        }
+
+        private StackPanel BuildFallbackPluginBody(PluginMetadata plugin, string? startupError = null)
+        {
+            string? err = !string.IsNullOrWhiteSpace(startupError)
+                ? startupError
+                : _pluginHostService.GetStartupError(plugin.id);
+
+            StackPanel fallbackBody = new StackPanel();
+            fallbackBody.Children.Add(new TextBlock
+            {
+                Text = plugin.description,
+                FontSize = 11,
+                Foreground = new SolidColorBrush(MediaColor.FromRgb(161, 161, 170)),
+                TextWrapping = TextWrapping.Wrap
+            });
+
+            if (!string.IsNullOrWhiteSpace(err))
+            {
+                fallbackBody.Children.Add(new TextBlock
+                {
+                    Text = err,
+                    FontSize = 10.5,
+                    Foreground = new SolidColorBrush(MediaColor.FromRgb(252, 165, 165)),
+                    TextWrapping = TextWrapping.Wrap,
+                    Margin = new Thickness(0, 6, 0, 0)
+                });
+            }
+
+            fallbackBody.Children.Add(new TextBlock
+            {
+                Text = plugin.entryPoint,
+                FontFamily = new MediaFontFamily("Consolas"),
+                FontSize = 10,
+                Foreground = new SolidColorBrush(MediaColor.FromRgb(113, 113, 122)),
+                Margin = new Thickness(0, 6, 0, 0)
+            });
+
+            return fallbackBody;
+        }
+
         private void OnPluginRenderReceived(string pluginId, PluginRenderPayload payload)
         {
             _latestPayloads[pluginId] = payload;
@@ -1319,23 +1370,7 @@ namespace FuncOverlay
             }
             else
             {
-                StackPanel fallbackBody = new StackPanel();
-                fallbackBody.Children.Add(new TextBlock
-                {
-                    Text = plugin.description,
-                    FontSize = 11,
-                    Foreground = new SolidColorBrush(MediaColor.FromRgb(161, 161, 170)),
-                    TextWrapping = TextWrapping.Wrap
-                });
-                fallbackBody.Children.Add(new TextBlock
-                {
-                    Text = plugin.entryPoint,
-                    FontFamily = new MediaFontFamily("Consolas"),
-                    FontSize = 10,
-                    Foreground = new SolidColorBrush(MediaColor.FromRgb(113, 113, 122)),
-                    Margin = new Thickness(0, 6, 0, 0)
-                });
-                bodyHost.Child = fallbackBody;
+                bodyHost.Child = BuildFallbackPluginBody(plugin);
             }
 
             root.Children.Add(bodyHost);

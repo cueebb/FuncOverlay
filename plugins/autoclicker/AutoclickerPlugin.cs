@@ -169,9 +169,23 @@ namespace FuncOverlay.Plugins.Autoclicker
         {
             base.OnLoad(context);
             LoadSettingsFromMap(context.GetSettings());
-            StartWorkerThread();
-            EnsureHooksInstalled();
             RenderUi();
+            try
+            {
+                StartWorkerThread();
+            }
+            catch (Exception ex)
+            {
+                context.Log($"Autoclicker worker start failed: {ex.Message}");
+            }
+            try
+            {
+                EnsureHooksInstalled();
+            }
+            catch (Exception ex)
+            {
+                context.Log($"Autoclicker hook install failed: {ex.Message}");
+            }
         }
 
         public override void OnRender()
@@ -401,20 +415,26 @@ namespace FuncOverlay.Plugins.Autoclicker
             void Install()
             {
                 if (_disposing) return;
-                using Process proc = Process.GetCurrentProcess();
-                using ProcessModule? mod = proc.MainModule;
-                IntPtr hMod = mod != null ? GetModuleHandle(mod.ModuleName) : IntPtr.Zero;
+                IntPtr hMod = GetModuleHandle(null);
 
                 if (_keyboardHook == IntPtr.Zero)
                 {
                     _keyboardHookProc = KeyboardHookCallback;
                     _keyboardHook = SetWindowsHookEx(WH_KEYBOARD_LL, _keyboardHookProc, hMod, 0);
+                    if (_keyboardHook == IntPtr.Zero)
+                    {
+                        Context?.Log($"Autoclicker keyboard hook unavailable (Win32={Marshal.GetLastWin32Error()}).");
+                    }
                 }
 
                 if (_mouseHook == IntPtr.Zero)
                 {
                     _mouseHookProc = MouseHookCallback;
                     _mouseHook = SetWindowsHookEx(WH_MOUSE_LL, _mouseHookProc, hMod, 0);
+                    if (_mouseHook == IntPtr.Zero)
+                    {
+                        Context?.Log($"Autoclicker mouse hook unavailable (Win32={Marshal.GetLastWin32Error()}).");
+                    }
                 }
             }
 

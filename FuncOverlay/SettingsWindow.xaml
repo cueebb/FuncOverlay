@@ -408,17 +408,21 @@
     </Window.Resources>
 
     <!-- Custom Frameless Window Container (Zero Default Windows Shell Chrome) -->
-    <Grid Margin="8">
+    <Grid Margin="18">
+        <!-- Dedicated Shadow Underlay (kept clear of inner content clipping) -->
+        <Border Background="#FF09090B"
+                CornerRadius="16"
+                IsHitTestVisible="False">
+            <Border.Effect>
+                <DropShadowEffect Color="#000000" BlurRadius="14" ShadowDepth="2" Opacity="0.65" />
+            </Border.Effect>
+        </Border>
+
         <Border Background="#F509090B"
                 BorderBrush="#FF27272A"
                 BorderThickness="1"
-                CornerRadius="16"
-                ClipToBounds="True">
-            <Border.Effect>
-                <DropShadowEffect Color="#000000" BlurRadius="22" ShadowDepth="4" Opacity="0.75" />
-            </Border.Effect>
-
-            <Grid>
+                CornerRadius="16">
+            <Grid x:Name="SettingsContentGrid" SizeChanged="SettingsContentGrid_SizeChanged">
                 <!-- Main Settings Layout: Row 0 stretches edge-to-edge up to the very top border for full upper drag -->
                 <Grid>
                     <Grid.RowDefinitions>

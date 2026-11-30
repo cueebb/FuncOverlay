@@ -256,9 +256,20 @@ namespace FuncOverlay.Core
             {
                 return CopyPluginDirectory(sourcePath);
             }
-            if (File.Exists(sourcePath) && Path.GetExtension(sourcePath).Equals(".zip", StringComparison.OrdinalIgnoreCase))
+            if (File.Exists(sourcePath))
             {
-                return ExtractPluginArchive(sourcePath);
+                if (Path.GetExtension(sourcePath).Equals(".zip", StringComparison.OrdinalIgnoreCase))
+                {
+                    return ExtractPluginArchive(sourcePath);
+                }
+                if (Path.GetFileName(sourcePath).Equals("metadata.json", StringComparison.OrdinalIgnoreCase))
+                {
+                    string? parentDir = Path.GetDirectoryName(sourcePath);
+                    if (!string.IsNullOrEmpty(parentDir) && Directory.Exists(parentDir))
+                    {
+                        return CopyPluginDirectory(parentDir);
+                    }
+                }
             }
             return false;
         }

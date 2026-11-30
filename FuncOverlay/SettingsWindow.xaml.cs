@@ -67,6 +67,14 @@ namespace FuncOverlay
             this.Closing += SettingsWindow_Closing;
         }
 
+        private void SettingsContentGrid_SizeChanged(object sender, SizeChangedEventArgs e)
+        {
+            if (e.NewSize.Width > 0 && e.NewSize.Height > 0)
+            {
+                SettingsContentGrid.Clip = new RectangleGeometry(new Rect(0, 0, e.NewSize.Width, e.NewSize.Height), 15, 15);
+            }
+        }
+
         private void SettingsWindow_Closing(object? sender, System.ComponentModel.CancelEventArgs e)
         {
             // Commit any active input focus and persist latest settings cleanly
@@ -153,6 +161,7 @@ namespace FuncOverlay
                 _mainWindow.SaveSettings();
                 _mainWindow.ReloadOverlayContent();
                 RefreshMonitorPriorityLists();
+                RefreshInstalledPluginsList();
             }
         }
 
@@ -584,15 +593,17 @@ namespace FuncOverlay
 
         private void InstallPlugin_Click(object sender, RoutedEventArgs e)
         {
-            // Custom monochrome WPF picker (zero default Windows shell OpenFileDialog)
-            PluginPickerWindow picker = new PluginPickerWindow
+            var dialog = new Microsoft.Win32.OpenFileDialog
             {
-                Owner = this
+                Title = "Select Plugin (.zip or metadata.json)",
+                Filter = "Plugin Packages (*.zip;metadata.json)|*.zip;metadata.json|ZIP Archives (*.zip)|*.zip|Plugin Metadata (metadata.json)|metadata.json|All Files (*.*)|*.*",
+                CheckFileExists = true,
+                Multiselect = false
             };
 
-            if (picker.ShowDialog() == true && !string.IsNullOrEmpty(picker.SelectedPath))
+            if (dialog.ShowDialog(this) == true && !string.IsNullOrEmpty(dialog.FileName))
             {
-                bool success = _pluginManager.InstallFromPath(picker.SelectedPath);
+                bool success = _pluginManager.InstallFromPath(dialog.FileName);
                 if (success)
                 {
                     _mainWindow.ReloadOverlayContent();
@@ -1438,55 +1449,58 @@ namespace FuncOverlay
                 }
             };
 
-            // 4. Per-plugin Monitor priority list (stored in metadata.json position.monitors)
-            posPanel.Children.Add(new Border
+            // 4. Per-plugin Monitor priority list (only visible when Multiple monitors mode is selected)
+            if (string.Equals(AppSettingsManager.NormalizeMonitorMode(_mainWindow.MonitorMode), "multiple", StringComparison.OrdinalIgnoreCase))
             {
-                Height = 1,
-                Background = new SolidColorBrush(MediaColor.FromRgb(24, 24, 27)),
-                Margin = new Thickness(0, 12, 0, 10)
-            });
+                posPanel.Children.Add(new Border
+                {
+                    Height = 1,
+                    Background = new SolidColorBrush(MediaColor.FromRgb(24, 24, 27)),
+                    Margin = new Thickness(0, 12, 0, 10)
+                });
 
-            posPanel.Children.Add(new TextBlock
-            {
-                Text = "Monitor",
-                FontSize = 11.5,
-                FontWeight = FontWeights.Medium,
-                Foreground = new SolidColorBrush(MediaColor.FromRgb(228, 228, 231)),
-                Margin = new Thickness(0, 0, 0, 2)
-            });
-            posPanel.Children.Add(new TextBlock
-            {
-                Text = "Priority order of displays for this plugin (active in Multiple monitors mode; saved in metadata.json).",
-                FontSize = 10,
-                Foreground = new SolidColorBrush(MediaColor.FromRgb(113, 113, 122)),
-                TextWrapping = TextWrapping.Wrap,
-                Margin = new Thickness(0, 0, 0, 8)
-            });
+                posPanel.Children.Add(new TextBlock
+                {
+                    Text = "Monitor",
+                    FontSize = 11.5,
+                    FontWeight = FontWeights.Medium,
+                    Foreground = new SolidColorBrush(MediaColor.FromRgb(228, 228, 231)),
+                    Margin = new Thickness(0, 0, 0, 2)
+                });
+                posPanel.Children.Add(new TextBlock
+                {
+                    Text = "Priority order of displays for this plugin (saved in metadata.json).",
+                    FontSize = 10,
+                    Foreground = new SolidColorBrush(MediaColor.FromRgb(113, 113, 122)),
+                    TextWrapping = TextWrapping.Wrap,
+                    Margin = new Thickness(0, 0, 0, 8)
+                });
 
-            StackPanel pluginMonitorsList = new StackPanel();
-            void RebuildPluginMonitorsList()
-            {
-                var connectedNow = _mainWindow.SyncMonitorListsWithSystem(saveIfChanged: false);
-                List<string> seedOrder = (plugin.Metadata.position?.monitors != null && plugin.Metadata.position.monitors.Count > 0)
-                    ? plugin.Metadata.position.monitors
-                    : _mainWindow.DefaultMonitorOrder;
+                StackPanel pluginMonitorsList = new StackPanel();
+                void RebuildPluginMonitorsList()
+                {
+                    var connectedNow = _mainWindow.SyncMonitorListsWithSystem(saveIfChanged: false);
+                    List<string> seedOrder = (plugin.Metadata.position?.monitors != null && plugin.Metadata.position.monitors.Count > 0)
+                        ? plugin.Metadata.position.monitors
+                        : _mainWindow.DefaultMonitorOrder;
 
-                PopulateReorderableMonitorList(
-                    pluginMonitorsList,
-                    seedOrder,
-                    connectedNow,
-                    newOrder =>
-                    {
-                        plugin.Metadata.position ??= new PluginPosition();
-                        plugin.Metadata.position.monitors = new List<string>(newOrder);
-                        _pluginManager.UpdatePluginMonitors(plugin.Metadata.id, newOrder);
-                        _mainWindow.ReloadOverlayContent();
-                        RebuildPluginMonitorsList();
-                    });
+                    PopulateReorderableMonitorList(
+                        pluginMonitorsList,
+                        seedOrder,
+                        connectedNow,
+                        newOrder =>
+                        {
+                            plugin.Metadata.position ??= new PluginPosition();
+                            plugin.Metadata.position.monitors = new List<string>(newOrder);
+                            _pluginManager.UpdatePluginMonitors(plugin.Metadata.id, newOrder);
+                            _mainWindow.ReloadOverlayContent();
+                            RebuildPluginMonitorsList();
+                        });
+                }
+
+                RebuildPluginMonitorsList();
+                posPanel.Children.Add(pluginMonitorsList);
             }
-
-            RebuildPluginMonitorsList();
-            posPanel.Children.Add(pluginMonitorsList);
 
             posBox.Child = posPanel;
             return posBox;

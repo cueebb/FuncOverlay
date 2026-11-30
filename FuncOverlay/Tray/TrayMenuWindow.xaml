@@ -48,16 +48,22 @@
     </Window.Resources>
 
     <!-- Floating Monochrome Tray Popup Matching Google AI Studio Preview -->
-    <Grid Margin="8">
+    <Grid Margin="16">
+        <Border Width="264"
+                Background="#FF09090B"
+                CornerRadius="16"
+                IsHitTestVisible="False">
+            <Border.Effect>
+                <DropShadowEffect Color="#000000" BlurRadius="12" ShadowDepth="2" Opacity="0.65" />
+            </Border.Effect>
+        </Border>
+
         <Border Width="264"
                 Background="#F509090B"
                 BorderBrush="#FF27272A"
                 BorderThickness="1"
                 CornerRadius="16"
                 Padding="8">
-            <Border.Effect>
-                <DropShadowEffect Color="#000000" BlurRadius="18" ShadowDepth="4" Opacity="0.75" />
-            </Border.Effect>
 
             <StackPanel>
                 <!-- Header matching WindowsTrayArea.tsx -->

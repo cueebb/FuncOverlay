@@ -33,49 +33,5 @@
     "hotkeyName": "F6",
     "hotkeyIsMouse": false
   },
-  "settingsSchema": [
-    {
-      "key": "cps",
-      "label": "Clicks Per Second (CPS)",
-      "description": "Target click or key-press rate per second (1 - 100000).",
-      "type": "int",
-      "defaultValue": 20,
-      "value": 20
-    },
-    {
-      "key": "actionType",
-      "label": "Action Type",
-      "description": "Choose between clicking a mouse button or pressing a keyboard key.",
-      "type": "select",
-      "options": ["mouse", "keyboard"],
-      "defaultValue": "mouse",
-      "value": "mouse"
-    },
-    {
-      "key": "mouseButton",
-      "label": "Mouse Button",
-      "description": "Mouse button used when Action Type is 'mouse'.",
-      "type": "select",
-      "options": ["left", "middle", "right"],
-      "defaultValue": "left",
-      "value": "left"
-    },
-    {
-      "key": "triggerMode",
-      "label": "Trigger Mode",
-      "description": "Toggle starts/stops on each press; Hold clicks only while the hotkey is held.",
-      "type": "select",
-      "options": ["toggle", "hold"],
-      "defaultValue": "toggle",
-      "value": "toggle"
-    },
-    {
-      "key": "hotkeyName",
-      "label": "Hotkey Display",
-      "description": "Currently bound global hotkey (configure directly in the overlay widget).",
-      "type": "string",
-      "defaultValue": "F6",
-      "value": "F6"
-    }
-  ]
+  "settingsSchema": []
 }

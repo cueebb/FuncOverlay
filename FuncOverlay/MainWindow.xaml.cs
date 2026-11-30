@@ -1155,8 +1155,7 @@ namespace FuncOverlay
                 Background = new SolidColorBrush(MediaColor.FromArgb(240, 24, 24, 27)), // #F018181B
                 BorderBrush = new SolidColorBrush(MediaColor.FromRgb(45, 45, 50)),       // #2D2D32
                 BorderThickness = new Thickness(1),
-                CornerRadius = new CornerRadius(12),
-                ClipToBounds = true
+                CornerRadius = new CornerRadius(12)
             };
 
             // Keep anchors & dependent widgets aligned whenever card height changes dynamically
@@ -1170,6 +1169,13 @@ namespace FuncOverlay
             {
                 Orientation = Orientation.Vertical
             };
+            root.SizeChanged += (s, e) =>
+            {
+                if (e.NewSize.Width > 0 && e.NewSize.Height > 0)
+                {
+                    root.Clip = new RectangleGeometry(new Rect(0, 0, e.NewSize.Width, e.NewSize.Height), 11, 11);
+                }
+            };
 
             // Compact Draggable Gray Header (unless position is locked)
             Border titleBar = new Border
@@ -1178,6 +1184,7 @@ namespace FuncOverlay
                 Background = new SolidColorBrush(MediaColor.FromRgb(31, 31, 35)),       // #1F1F23
                 BorderBrush = new SolidColorBrush(MediaColor.FromRgb(45, 45, 50)),
                 BorderThickness = new Thickness(0, 0, 0, 1),
+                CornerRadius = new CornerRadius(11, 11, 0, 0),
                 Padding = new Thickness(10, 0, 10, 0),
                 Cursor = plugin.locked ? System.Windows.Input.Cursors.Arrow : System.Windows.Input.Cursors.SizeAll
             };

@@ -183,6 +183,7 @@ namespace FuncOverlay.Plugins.Autoclicker
         private long _listenArmedAtTickMs;
 
         private volatile bool _disposing;
+        private volatile bool _masterEnabled = true;
         private volatile bool _isRunning;
         private volatile bool _isListeningActionKey;
         private volatile bool _isListeningHotkey;
@@ -221,8 +222,13 @@ namespace FuncOverlay.Plugins.Autoclicker
 
         private WpfTextBox? _cpsInput;
         private bool _updatingCpsText;
+        private TextBlock? _cpsHintText;
         private Ellipse? _statusDot;
         private TextBlock? _statusText;
+
+        private WpfBorder? _masterSwitchTrack;
+        private WpfBorder? _masterSwitchKnob;
+        private TextBlock? _masterSwitchLabel;
 
         private WpfBorder? _triggerModeTrigger;
         private TextBlock? _triggerModeText;
@@ -460,6 +466,14 @@ namespace FuncOverlay.Plugins.Autoclicker
 
         private void LoadSettingsFromMap(IReadOnlyDictionary<string, object?> settings)
         {
+            _masterEnabled = ReadBool(settings, "armed", true);
+            if (!_masterEnabled && _isRunning)
+            {
+                _isRunning = false;
+                _hotkeyPhysicallyDown = false;
+                _startSignal.Reset();
+            }
+
             _cps = Math.Clamp(ReadInt(settings, "cps", 20), 1, 100000);
 
             string act = ReadString(settings, "actionType", "mouse").Trim().ToLowerInvariant();
@@ -495,6 +509,28 @@ namespace FuncOverlay.Plugins.Autoclicker
             root.Loaded += OnRootLoaded;
             root.Unloaded += OnRootUnloaded;
             root.PreviewKeyDown += OnViewPreviewKeyDown;
+
+            // Master On/Off Switch Header Row
+            var masterBar = new Grid { Margin = new Thickness(0, 0, 0, 8) };
+            masterBar.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+            masterBar.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+
+            var masterTitle = new TextBlock
+            {
+                Text = "AUTOCLICKER",
+                FontFamily = new WpfFontFamily("Consolas"),
+                FontSize = 10,
+                FontWeight = FontWeights.SemiBold,
+                Foreground = BrushFromRgb(161, 161, 170),
+                VerticalAlignment = WpfVerticalAlignment.Center
+            };
+            Grid.SetColumn(masterTitle, 0);
+            masterBar.Children.Add(masterTitle);
+
+            var switchContainer = CreateMasterSwitchControl(out _masterSwitchTrack, out _masterSwitchKnob, out _masterSwitchLabel);
+            Grid.SetColumn(switchContainer, 1);
+            masterBar.Children.Add(switchContainer);
+            root.Children.Add(masterBar);
 
             // Top Row: ACTION section (Left) + CPS & Status section (Right)
             var topGrid = new Grid();
@@ -563,12 +599,23 @@ namespace FuncOverlay.Plugins.Autoclicker
 
             root.Children.Add(topGrid);
 
+            _cpsHintText = new TextBlock
+            {
+                Text = "Note: 200+ CPS can make PC lag and work poorly",
+                FontFamily = new WpfFontFamily("Segoe UI"),
+                FontSize = 10,
+                Foreground = BrushFromRgb(113, 113, 122),
+                HorizontalAlignment = WpfHorizontalAlignment.Right,
+                Margin = new Thickness(0, 6, 0, 0)
+            };
+            root.Children.Add(_cpsHintText);
+
             // Divider
             root.Children.Add(new WpfBorder
             {
                 Height = 1,
                 Background = BrushFromRgb(45, 45, 50),
-                Margin = new Thickness(0, 10, 0, 10),
+                Margin = new Thickness(0, 8, 0, 10),
                 SnapsToDevicePixels = true
             });
 
@@ -620,6 +667,7 @@ namespace FuncOverlay.Plugins.Autoclicker
                 tooltip: "Start or stop autoclicker",
                 onClick: () =>
                 {
+                    if (!_masterEnabled) return;
                     CancelListeningInternal(refreshUi: false);
                     SetRunning(!_isRunning);
                 });
@@ -1006,11 +1054,30 @@ namespace FuncOverlay.Plugins.Autoclicker
                     _updatingCpsText = false;
                 }
             }
+            if (_masterSwitchTrack != null && _masterSwitchKnob != null && _masterSwitchLabel != null)
+            {
+                _masterSwitchTrack.Background = _masterEnabled ? BrushFromRgb(244, 244, 245) : BrushFromRgb(32, 32, 38);
+                _masterSwitchTrack.BorderBrush = _masterEnabled ? BrushFromRgb(244, 244, 245) : BrushFromRgb(63, 63, 70);
+                _masterSwitchKnob.Background = _masterEnabled ? BrushFromRgb(24, 24, 27) : BrushFromRgb(161, 161, 170);
+                _masterSwitchKnob.HorizontalAlignment = _masterEnabled ? WpfHorizontalAlignment.Right : WpfHorizontalAlignment.Left;
+                _masterSwitchLabel.Text = _masterEnabled ? "On" : "Off";
+                _masterSwitchLabel.Foreground = _masterEnabled ? BrushFromRgb(244, 244, 245) : BrushFromRgb(113, 113, 122);
+            }
+
             if (_statusDot != null && _statusText != null)
             {
-                _statusDot.Fill = _isRunning ? BrushFromRgb(34, 197, 94) : BrushFromRgb(113, 113, 122);
-                _statusText.Text = _isRunning ? "Running" : "Idle";
+                if (!_masterEnabled)
+                {
+                    _statusDot.Fill = BrushFromRgb(82, 82, 91);
+                    _statusText.Text = "Off";
+                }
+                else
+                {
+                    _statusDot.Fill = _isRunning ? BrushFromRgb(34, 197, 94) : BrushFromRgb(113, 113, 122);
+                    _statusText.Text = _isRunning ? "Running" : "Idle";
+                }
             }
+            RefreshCpsHint();
 
             // 5. Trigger Mode + Hotkey
             if (_triggerModeText != null)
@@ -1069,7 +1136,9 @@ namespace FuncOverlay.Plugins.Autoclicker
                 string toggleLabel = (_isRunning ? "Stop " : "Start ") + _hotkeyName;
                 ApplyButtonStyle(_toggleRunButton, _toggleRunButtonText,
                     text: toggleLabel,
-                    variant: _isRunning ? "danger" : "primary");
+                    variant: !_masterEnabled ? "disabled" : (_isRunning ? "danger" : "primary"));
+                _toggleRunButton.Opacity = _masterEnabled ? 1.0 : 0.45;
+                _toggleRunButton.Cursor = _masterEnabled ? WpfCursors.Hand : WpfCursors.Arrow;
             }
 
             if (_footerRightHint != null)
@@ -1497,6 +1566,13 @@ namespace FuncOverlay.Plugins.Autoclicker
                 tb.Foreground = BrushFromRgb(254, 202, 202);
                 tb.FontWeight = FontWeights.SemiBold;
             }
+            else if (variant == "disabled")
+            {
+                btn.Background = BrushFromRgb(32, 32, 36);
+                btn.BorderBrush = BrushFromRgb(52, 52, 58);
+                tb.Foreground = BrushFromRgb(113, 113, 122);
+                tb.FontWeight = FontWeights.Medium;
+            }
             else
             {
                 btn.Background = btn.IsMouseOver ? BrushFromRgb(58, 58, 66) : BrushFromRgb(42, 42, 46);
@@ -1516,6 +1592,7 @@ namespace FuncOverlay.Plugins.Autoclicker
                 ("danger", "hover") => BrushFromRgb(82, 35, 42),
                 ("danger", "press") => BrushFromRgb(102, 41, 50),
                 ("danger", _) => BrushFromRgb(63, 29, 34),
+                ("disabled", _) => BrushFromRgb(32, 32, 36),
                 (_, "hover") => BrushFromRgb(58, 58, 66),
                 (_, "press") => BrushFromRgb(74, 74, 84),
                 _ => BrushFromRgb(42, 42, 46)
@@ -1538,7 +1615,7 @@ namespace FuncOverlay.Plugins.Autoclicker
                 TextAlignment = TextAlignment.Right,
                 VerticalContentAlignment = WpfVerticalAlignment.Center,
                 AcceptsReturn = false,
-                ToolTip = CreateTooltip("Clicks per second (1 - 100000)")
+                ToolTip = CreateTooltip("Clicks per second (1 - 100000). Note: 200+ CPS can make PC lag and work poorly.")
             };
 
             tb.PreviewTextInput += (s, e) =>
@@ -1580,6 +1657,7 @@ namespace FuncOverlay.Plugins.Autoclicker
                 {
                     _cps = Math.Clamp(parsed, 1, 100000);
                     Context?.UpdateSetting("cps", _cps);
+                    RefreshCpsHint();
                 }
             };
 
@@ -1612,6 +1690,7 @@ namespace FuncOverlay.Plugins.Autoclicker
             _updatingCpsText = true;
             tb.Text = _cps.ToString(CultureInfo.InvariantCulture);
             _updatingCpsText = false;
+            RefreshCpsHint();
         }
 
         private static WpfBorder WrapCpsInputBorder(WpfTextBox tb)
@@ -1682,6 +1761,82 @@ namespace FuncOverlay.Plugins.Autoclicker
                 Padding = new Thickness(8, 3, 8, 3),
                 Child = row
             };
+        }
+
+        private void RefreshCpsHint()
+        {
+            if (_cpsHintText == null) return;
+            bool high = _cps >= 200;
+            _cpsHintText.Text = high
+                ? "Warning: 200+ CPS can make PC lag and work poorly"
+                : "Note: 200+ CPS can make PC lag and work poorly";
+            _cpsHintText.Foreground = high
+                ? BrushFromRgb(251, 191, 36)
+                : BrushFromRgb(113, 113, 122);
+        }
+
+        private StackPanel CreateMasterSwitchControl(out WpfBorder track, out WpfBorder knob, out TextBlock label)
+        {
+            var row = new StackPanel
+            {
+                Orientation = Orientation.Horizontal,
+                VerticalAlignment = WpfVerticalAlignment.Center,
+                Cursor = WpfCursors.Hand,
+                ToolTip = CreateTooltip("Enable or disable autoclicker hotkey activation")
+            };
+
+            label = new TextBlock
+            {
+                Text = _masterEnabled ? "On" : "Off",
+                FontFamily = new WpfFontFamily("Consolas"),
+                FontSize = 10.5,
+                FontWeight = FontWeights.SemiBold,
+                Foreground = _masterEnabled ? BrushFromRgb(244, 244, 245) : BrushFromRgb(113, 113, 122),
+                VerticalAlignment = WpfVerticalAlignment.Center,
+                Margin = new Thickness(0, 0, 7, 0)
+            };
+
+            track = new WpfBorder
+            {
+                Width = 34,
+                Height = 18,
+                CornerRadius = new CornerRadius(9),
+                Background = _masterEnabled ? BrushFromRgb(244, 244, 245) : BrushFromRgb(32, 32, 38),
+                BorderBrush = _masterEnabled ? BrushFromRgb(244, 244, 245) : BrushFromRgb(63, 63, 70),
+                BorderThickness = new Thickness(1),
+                Padding = new Thickness(2),
+                VerticalAlignment = WpfVerticalAlignment.Center
+            };
+
+            knob = new WpfBorder
+            {
+                Width = 12,
+                Height = 12,
+                CornerRadius = new CornerRadius(6),
+                Background = _masterEnabled ? BrushFromRgb(24, 24, 27) : BrushFromRgb(161, 161, 170),
+                HorizontalAlignment = _masterEnabled ? WpfHorizontalAlignment.Right : WpfHorizontalAlignment.Left,
+                VerticalAlignment = WpfVerticalAlignment.Center
+            };
+            track.Child = knob;
+
+            row.Children.Add(label);
+            row.Children.Add(track);
+
+            row.MouseLeftButtonDown += (s, e) =>
+            {
+                _masterEnabled = !_masterEnabled;
+                if (!_masterEnabled)
+                {
+                    _isRunning = false;
+                    _hotkeyPhysicallyDown = false;
+                    _startSignal.Reset();
+                }
+                Context?.UpdateSetting("armed", _masterEnabled);
+                RefreshViewControls();
+                e.Handled = true;
+            };
+
+            return row;
         }
 
         private static TextBlock MakeSectionLabel(string text, Thickness margin)
@@ -1992,6 +2147,18 @@ namespace FuncOverlay.Plugins.Autoclicker
 
         private void HandleTriggerKeyEdge(bool isDown, bool isUp)
         {
+            if (!_masterEnabled)
+            {
+                _hotkeyPhysicallyDown = isDown;
+                if (_isRunning)
+                {
+                    _isRunning = false;
+                    _startSignal.Reset();
+                    RefreshUiOnDispatcher();
+                }
+                return;
+            }
+
             if (isDown)
             {
                 if (_hotkeyPhysicallyDown) return; // Ignore auto-repeat while held

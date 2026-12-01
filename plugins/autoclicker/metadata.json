@@ -20,9 +20,10 @@
   },
   "size": {
     "width": 416,
-    "height": 215
+    "height": 252
   },
   "settings": {
+    "armed": true,
     "cps": 20,
     "actionType": "mouse",
     "mouseButton": "left",

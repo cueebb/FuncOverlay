@@ -372,7 +372,7 @@ namespace FuncOverlay.Plugins.Autoclicker
 
             try
             {
-                EnsureHooksInstalled();
+                SyncHooksState();
             }
             catch (Exception ex)
             {
@@ -418,6 +418,7 @@ namespace FuncOverlay.Plugins.Autoclicker
                     if (evt.Settings != null)
                     {
                         LoadSettingsFromMap(evt.Settings);
+                        SyncHooksState();
                         RefreshUiOnDispatcher();
                     }
                     break;
@@ -846,6 +847,7 @@ namespace FuncOverlay.Plugins.Autoclicker
             _isListeningHotkey = false;
             ArmListeningState();
             _isListeningActionKey = true;
+            SyncHooksState();
             RefreshViewControls();
             _rootView?.Focus();
         }
@@ -868,6 +870,7 @@ namespace FuncOverlay.Plugins.Autoclicker
             _isListeningActionKey = false;
             ArmListeningState();
             _isListeningHotkey = true;
+            SyncHooksState();
             RefreshViewControls();
             _rootView?.Focus();
         }
@@ -896,6 +899,7 @@ namespace FuncOverlay.Plugins.Autoclicker
             {
                 _preHeldVks.Clear();
             }
+            SyncHooksStateOnDispatcher();
             if (refreshUi)
             {
                 RefreshUiOnDispatcher();
@@ -916,6 +920,7 @@ namespace FuncOverlay.Plugins.Autoclicker
                 ["keyVk"] = _keyVk,
                 ["keyName"] = _keyName
             });
+            SyncHooksStateOnDispatcher();
             RefreshUiOnDispatcher();
         }
 
@@ -936,6 +941,7 @@ namespace FuncOverlay.Plugins.Autoclicker
                 ["hotkeyName"] = _hotkeyName,
                 ["hotkeyIsMouse"] = _hotkeyIsMouse
             });
+            SyncHooksStateOnDispatcher();
             RefreshUiOnDispatcher();
         }
 
@@ -944,6 +950,7 @@ namespace FuncOverlay.Plugins.Autoclicker
             _isRunning = running;
             if (running) _startSignal.Set();
             else _startSignal.Reset();
+            SyncHooksStateOnDispatcher();
             RefreshUiOnDispatcher();
         }
 
@@ -1832,6 +1839,7 @@ namespace FuncOverlay.Plugins.Autoclicker
                     _startSignal.Reset();
                 }
                 Context?.UpdateSetting("armed", _masterEnabled);
+                SyncHooksState();
                 RefreshViewControls();
                 e.Handled = true;
             };
@@ -1891,42 +1899,79 @@ namespace FuncOverlay.Plugins.Autoclicker
             return new SolidColorBrush(WpfColor.FromRgb(r, g, b));
         }
 
-        private void EnsureHooksInstalled()
+        private void SyncHooksStateOnDispatcher()
         {
-            void Install()
-            {
-                if (_disposing) return;
-                IntPtr hMod = GetModuleHandle(null);
-
-                if (_keyboardHook == IntPtr.Zero)
-                {
-                    _keyboardHookProc = KeyboardHookCallback;
-                    _keyboardHook = SetWindowsHookEx(WH_KEYBOARD_LL, _keyboardHookProc, hMod, 0);
-                    if (_keyboardHook == IntPtr.Zero)
-                    {
-                        Context?.Log($"Autoclicker keyboard hook unavailable (Win32={Marshal.GetLastWin32Error()}).");
-                    }
-                }
-
-                if (_mouseHook == IntPtr.Zero)
-                {
-                    _mouseHookProc = MouseHookCallback;
-                    _mouseHook = SetWindowsHookEx(WH_MOUSE_LL, _mouseHookProc, hMod, 0);
-                    if (_mouseHook == IntPtr.Zero)
-                    {
-                        Context?.Log($"Autoclicker mouse hook unavailable (Win32={Marshal.GetLastWin32Error()}).");
-                    }
-                }
-            }
-
             if (Context?.UiDispatcher != null && !Context.UiDispatcher.CheckAccess())
             {
-                Context.UiDispatcher.Invoke(Install);
+                _ = Context.UiDispatcher.BeginInvoke(new Action(SyncHooksState));
             }
             else
             {
-                Install();
+                SyncHooksState();
             }
+        }
+
+        private void SyncHooksState()
+        {
+            void Apply()
+            {
+                bool needKeyboard = !_disposing && (
+                    _isListeningActionKey ||
+                    _isListeningHotkey ||
+                    _isRunning ||
+                    (_masterEnabled && !_hotkeyIsMouse));
+
+                bool needMouse = !_disposing && (
+                    _isListeningHotkey ||
+                    (_masterEnabled && _hotkeyIsMouse));
+
+                if (needKeyboard || needMouse)
+                {
+                    IntPtr hMod = GetModuleHandle(null);
+                    if (needKeyboard && _keyboardHook == IntPtr.Zero)
+                    {
+                        _keyboardHookProc = KeyboardHookCallback;
+                        _keyboardHook = SetWindowsHookEx(WH_KEYBOARD_LL, _keyboardHookProc, hMod, 0);
+                        if (_keyboardHook == IntPtr.Zero)
+                        {
+                            Context?.Log($"Autoclicker keyboard hook unavailable (Win32={Marshal.GetLastWin32Error()}).");
+                        }
+                    }
+                    if (needMouse && _mouseHook == IntPtr.Zero)
+                    {
+                        _mouseHookProc = MouseHookCallback;
+                        _mouseHook = SetWindowsHookEx(WH_MOUSE_LL, _mouseHookProc, hMod, 0);
+                        if (_mouseHook == IntPtr.Zero)
+                        {
+                            Context?.Log($"Autoclicker mouse hook unavailable (Win32={Marshal.GetLastWin32Error()}).");
+                        }
+                    }
+                }
+
+                if (!needKeyboard && _keyboardHook != IntPtr.Zero)
+                {
+                    UnhookWindowsHookEx(_keyboardHook);
+                    _keyboardHook = IntPtr.Zero;
+                }
+                if (!needMouse && _mouseHook != IntPtr.Zero)
+                {
+                    UnhookWindowsHookEx(_mouseHook);
+                    _mouseHook = IntPtr.Zero;
+                }
+            }
+
+            try
+            {
+                if (Context?.UiDispatcher != null && !Context.UiDispatcher.CheckAccess())
+                {
+                    _ = Context.UiDispatcher.BeginInvoke(new Action(Apply));
+                }
+                else
+                {
+                    Apply();
+                }
+            }
+            catch { }
         }
 
         private void RemoveHooks()
@@ -2009,6 +2054,7 @@ namespace FuncOverlay.Plugins.Autoclicker
 
                             _ = Context?.UiDispatcher.BeginInvoke(new Action(() =>
                             {
+                                SyncHooksState();
                                 RefreshViewControls();
                                 if (wasRunning)
                                 {
@@ -2056,6 +2102,7 @@ namespace FuncOverlay.Plugins.Autoclicker
                                         {
                                             _preHeldVks.Clear();
                                         }
+                                        SyncHooksStateOnDispatcher();
                                         RefreshUiOnDispatcher();
                                         return new IntPtr(1);
                                     }
@@ -2154,6 +2201,7 @@ namespace FuncOverlay.Plugins.Autoclicker
                 {
                     _isRunning = false;
                     _startSignal.Reset();
+                    SyncHooksStateOnDispatcher();
                     RefreshUiOnDispatcher();
                 }
                 return;
@@ -2168,6 +2216,7 @@ namespace FuncOverlay.Plugins.Autoclicker
                 _isRunning = nextRunning;
                 if (nextRunning) _startSignal.Set();
                 else _startSignal.Reset();
+                SyncHooksStateOnDispatcher();
                 RefreshUiOnDispatcher();
             }
             else if (isUp)
@@ -2177,6 +2226,7 @@ namespace FuncOverlay.Plugins.Autoclicker
                 {
                     _isRunning = false;
                     _startSignal.Reset();
+                    SyncHooksStateOnDispatcher();
                     RefreshUiOnDispatcher();
                 }
             }
@@ -2196,7 +2246,6 @@ namespace FuncOverlay.Plugins.Autoclicker
 
         private void ClickLoop()
         {
-            uint periodResult = timeBeginPeriod(1);
             try
             {
                 long freq = Stopwatch.Frequency;
@@ -2205,41 +2254,52 @@ namespace FuncOverlay.Plugins.Autoclicker
                 while (!_disposing)
                 {
                     _startSignal.Wait();
-                    if (_disposing) break;
+                    if (_disposing || !_isRunning) continue;
 
-                    long nextTick = Stopwatch.GetTimestamp();
-
-                    while (_isRunning && !_disposing)
+                    uint periodResult = timeBeginPeriod(1);
+                    try
                     {
-                        int currentCps = Math.Clamp(_cps, 1, 100000);
-                        SendConfiguredPulse(inputStructSize);
+                        long nextTick = Stopwatch.GetTimestamp();
 
-                        double intervalTicks = (double)freq / currentCps;
-                        nextTick += Math.Max(1L, (long)Math.Round(intervalTicks));
-
-                        long now = Stopwatch.GetTimestamp();
-                        long remaining = nextTick - now;
-
-                        // Prevent burst catch-up if system stalls
-                        if (remaining < -freq / 10)
+                        while (_isRunning && !_disposing)
                         {
-                            nextTick = now;
-                            remaining = 0;
+                            int currentCps = Math.Clamp(_cps, 1, 100000);
+                            SendConfiguredPulse(inputStructSize);
+
+                            double intervalTicks = (double)freq / currentCps;
+                            nextTick += Math.Max(1L, (long)Math.Round(intervalTicks));
+
+                            long now = Stopwatch.GetTimestamp();
+                            long remaining = nextTick - now;
+
+                            // Prevent burst catch-up if system stalls
+                            if (remaining < -freq / 10)
+                            {
+                                nextTick = now;
+                                remaining = 0;
+                            }
+
+                            if (remaining > 0)
+                            {
+                                double remainingMs = (remaining * 1000.0) / freq;
+                                if (remainingMs > 2.2)
+                                {
+                                    Thread.Sleep((int)Math.Floor(remainingMs - 1.5));
+                                }
+
+                                var spinner = new SpinWait();
+                                while (_isRunning && !_disposing && Stopwatch.GetTimestamp() < nextTick)
+                                {
+                                    spinner.SpinOnce(-1);
+                                }
+                            }
                         }
-
-                        if (remaining > 0)
+                    }
+                    finally
+                    {
+                        if (periodResult == 0)
                         {
-                            double remainingMs = (remaining * 1000.0) / freq;
-                            if (remainingMs > 2.2)
-                            {
-                                Thread.Sleep((int)Math.Floor(remainingMs - 1.5));
-                            }
-
-                            var spinner = new SpinWait();
-                            while (_isRunning && !_disposing && Stopwatch.GetTimestamp() < nextTick)
-                            {
-                                spinner.SpinOnce(-1);
-                            }
+                            timeEndPeriod(1);
                         }
                     }
                 }
@@ -2247,13 +2307,6 @@ namespace FuncOverlay.Plugins.Autoclicker
             catch (Exception ex)
             {
                 Context?.Log($"Autoclicker worker error: {ex.Message}");
-            }
-            finally
-            {
-                if (periodResult == 0)
-                {
-                    timeEndPeriod(1);
-                }
             }
         }
 

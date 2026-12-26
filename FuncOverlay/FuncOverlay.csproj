@@ -15,6 +15,11 @@
     <Version>1.0.0-dev</Version>
     <Company>FuncOverlay</Company>
     <Product>FuncOverlay</Product>
+    <PublishReadyToRun>true</PublishReadyToRun>
+    <TieredCompilation>true</TieredCompilation>
+    <TieredCompilationQuickJit>true</TieredCompilationQuickJit>
+    <ServerGarbageCollection>false</ServerGarbageCollection>
+    <RetainVMGarbageCollection>false</RetainVMGarbageCollection>
   </PropertyGroup>
 
   <!-- Remove System.Windows.Forms from implicit global usings to prevent CS0104 ambiguity with WPF Application & MessageBox -->

@@ -71,6 +71,12 @@ namespace FuncOverlay
         [DllImport("kernel32.dll", CharSet = CharSet.Unicode)]
         private static extern IntPtr GetModuleHandle(string? lpModuleName);
 
+        [DllImport("kernel32.dll")]
+        private static extern IntPtr GetCurrentProcess();
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        private static extern bool SetProcessWorkingSetSize(IntPtr hProcess, IntPtr dwMinimumWorkingSetSize, IntPtr dwMaximumWorkingSetSize);
+
         private readonly PluginManager _pluginManager;
         private readonly PluginIntentRouter _intentRouter;
         private readonly PluginHostService _pluginHostService;
@@ -106,6 +112,10 @@ namespace FuncOverlay
         private SettingsWindow? _settingsWindow;
         private string? _draggingPluginId;
         private MonitorDescriptor? _mainMonitor;
+        private List<MonitorDescriptor>? _cachedConnectedMonitors;
+        private CancellationTokenSource? _trayTrimCts;
+        private readonly List<(string PluginId, Ellipse Dot, DoubleAnimation Anim)> _blinkingDots =
+            new List<(string PluginId, Ellipse Dot, DoubleAnimation Anim)>();
 
         public bool IsOverlayVisible => _isOverlayVisible;
         public int FadeDurationMs { get; set; } = 250;
@@ -131,6 +141,7 @@ namespace FuncOverlay
                 SyncSettingsWindowIfOpen);
             _mediaSessionService = new MediaSessionService(this.Dispatcher);
             _mediaSessionService.SnapshotUpdated += OnMediaSnapshotUpdated;
+            _mediaSessionService.HardwareMediaKeyInterceptChanged += OnHardwareMediaKeyInterceptChanged;
             _pluginHostService.PluginRenderReceived += OnPluginRenderReceived;
             _pluginHostService.PluginStartupError += OnPluginStartupError;
             _pluginHostService.PluginHostNotice += msg => ShowOverlayToast(msg, 4500);
@@ -164,7 +175,7 @@ namespace FuncOverlay
             this.Deactivated += (s, e) => CloseAllMediaPopups();
             SystemEvents.DisplaySettingsChanged += OnDisplaySettingsChanged;
 
-            SyncMonitorListsWithSystem(saveIfChanged: true);
+            SyncMonitorListsWithSystem(saveIfChanged: true, forceRefresh: true);
             RefreshBackdropTint();
             ReloadOverlayContent();
 
@@ -192,7 +203,8 @@ namespace FuncOverlay
             HwndSource source = HwndSource.FromHwnd(_windowHandle);
             source.AddHook(HwndHook);
 
-            InstallKeyboardHook();
+            SyncKeyboardHook(_mediaSessionService.ShouldInterceptHardwareMediaKeys);
+            _pluginHostService.PreWarmPythonResolverAsync(_pluginManager.LoadedPluginFolders);
 
             if (_mainMonitor != null)
             {
@@ -207,6 +219,30 @@ namespace FuncOverlay
             }
         }
 
+        private void OnHardwareMediaKeyInterceptChanged(bool needed)
+        {
+            if (this.Dispatcher.CheckAccess())
+            {
+                SyncKeyboardHook(needed);
+            }
+            else
+            {
+                this.Dispatcher.BeginInvoke(new Action(() => SyncKeyboardHook(needed)));
+            }
+        }
+
+        private void SyncKeyboardHook(bool needed)
+        {
+            if (needed)
+            {
+                InstallKeyboardHook();
+            }
+            else
+            {
+                UninstallKeyboardHook();
+            }
+        }
+
         private void InstallKeyboardHook()
         {
             if (_keyboardHookId != IntPtr.Zero) return;
@@ -215,6 +251,14 @@ namespace FuncOverlay
             using ProcessModule? curMod = curProc.MainModule;
             IntPtr hMod = curMod != null ? GetModuleHandle(curMod.ModuleName) : IntPtr.Zero;
             _keyboardHookId = SetWindowsHookEx(WH_KEYBOARD_LL, _keyboardHookProc, hMod, 0);
+        }
+
+        private void UninstallKeyboardHook()
+        {
+            if (_keyboardHookId == IntPtr.Zero) return;
+            UnhookWindowsHookEx(_keyboardHookId);
+            _keyboardHookId = IntPtr.Zero;
+            _keyboardHookProc = null;
         }
 
         private IntPtr KeyboardHookCallback(int nCode, IntPtr wParam, IntPtr lParam)
@@ -258,15 +302,19 @@ namespace FuncOverlay
         {
             Dispatcher.BeginInvoke(DispatcherPriority.Background, new Action(() =>
             {
-                SyncMonitorListsWithSystem(saveIfChanged: true);
+                SyncMonitorListsWithSystem(saveIfChanged: true, forceRefresh: true);
                 ReloadOverlayContent();
                 SyncSettingsWindowIfOpen();
             }));
         }
 
-        public List<MonitorDescriptor> SyncMonitorListsWithSystem(bool saveIfChanged = false)
+        public List<MonitorDescriptor> SyncMonitorListsWithSystem(bool saveIfChanged = false, bool forceRefresh = false)
         {
-            var connected = MonitorManager.GetConnectedMonitors();
+            if (forceRefresh || _cachedConnectedMonitors == null || _cachedConnectedMonitors.Count == 0)
+            {
+                _cachedConnectedMonitors = MonitorManager.GetConnectedMonitors();
+            }
+            var connected = _cachedConnectedMonitors;
             DefaultMonitorOrder = MonitorManager.SyncOrder(DefaultMonitorOrder, connected, MonitorFriendlyNames);
             SingleMonitorOrder = MonitorManager.SyncOrder(SingleMonitorOrder, connected, MonitorFriendlyNames);
 
@@ -405,8 +453,9 @@ namespace FuncOverlay
                 return;
             }
 
+            CancelTrayWorkingSetTrim();
             _isOverlayVisible = true;
-            var connected = SyncMonitorListsWithSystem(saveIfChanged: false);
+            var connected = SyncMonitorListsWithSystem(saveIfChanged: false, forceRefresh: false);
             bool secondaryTopologyChanged = ApplyMonitorWindowLayout(connected, isActivation: true);
 
             if (!this.IsVisible)
@@ -431,11 +480,18 @@ namespace FuncOverlay
             }
 
             RepositionAllWidgets();
-            Dispatcher.BeginInvoke(DispatcherPriority.Loaded, new Action(RepositionAllWidgets));
-
-            _pluginHostService.StartAllForOpenOverlay(_pluginManager.LoadedPluginFolders);
+            ResumeOverlayAnimations();
             AnimateOpacity(1.0);
             this.Activate();
+
+            Dispatcher.BeginInvoke(DispatcherPriority.Loaded, new Action(RepositionAllWidgets));
+            Dispatcher.BeginInvoke(DispatcherPriority.Background, new Action(() =>
+            {
+                if (_isOverlayVisible)
+                {
+                    _pluginHostService.StartAllForOpenOverlay(_pluginManager.LoadedPluginFolders);
+                }
+            }));
         }
 
         public void HideOverlayWithAnimation()
@@ -445,11 +501,13 @@ namespace FuncOverlay
             _mediaSessionService.Stop();
             CloseAllMediaPopups();
             _pluginHostService.StopAllOnOverlayClosed();
+            PauseOverlayAnimations();
             AnimateOpacity(0.0);
             foreach (var sec in _secondaryWindows)
             {
                 sec.HideWithFade(FadeDurationMs, () => !_isOverlayVisible);
             }
+            ScheduleTrayWorkingSetTrim();
         }
 
         public void HideOverlayImmediately()
@@ -458,6 +516,7 @@ namespace FuncOverlay
             _mediaSessionService.Stop();
             CloseAllMediaPopups();
             _pluginHostService.StopAllOnOverlayClosed();
+            PauseOverlayAnimations();
             OverlayRootGrid.BeginAnimation(UIElement.OpacityProperty, null);
             OverlayRootGrid.Opacity = 0;
             this.Topmost = false;
@@ -465,6 +524,66 @@ namespace FuncOverlay
             foreach (var sec in _secondaryWindows)
             {
                 sec.HideImmediately();
+            }
+            ScheduleTrayWorkingSetTrim();
+        }
+
+        private void PauseOverlayAnimations()
+        {
+            foreach (var mv in _mediaViews.Values)
+            {
+                mv.StopAnimations();
+            }
+            for (int i = 0; i < _blinkingDots.Count; i++)
+            {
+                _blinkingDots[i].Dot.BeginAnimation(UIElement.OpacityProperty, null);
+                _blinkingDots[i].Dot.Opacity = 1.0;
+            }
+        }
+
+        private void ResumeOverlayAnimations()
+        {
+            foreach (var mv in _mediaViews.Values)
+            {
+                mv.ResumeAnimations();
+            }
+            for (int i = 0; i < _blinkingDots.Count; i++)
+            {
+                _blinkingDots[i].Dot.BeginAnimation(UIElement.OpacityProperty, _blinkingDots[i].Anim);
+            }
+        }
+
+        private void ScheduleTrayWorkingSetTrim()
+        {
+            CancelTrayWorkingSetTrim();
+            var cts = new CancellationTokenSource();
+            _trayTrimCts = cts;
+            CancellationToken token = cts.Token;
+
+            _ = Task.Run(async () =>
+            {
+                try
+                {
+                    await Task.Delay(4000, token).ConfigureAwait(false);
+                    if (token.IsCancellationRequested || _isOverlayVisible) return;
+                    SetProcessWorkingSetSize(GetCurrentProcess(), new IntPtr(-1), new IntPtr(-1));
+                }
+                catch (OperationCanceledException)
+                {
+                }
+                catch
+                {
+                }
+            }, token);
+        }
+
+        private void CancelTrayWorkingSetTrim()
+        {
+            var cts = Interlocked.Exchange(ref _trayTrimCts, null);
+            if (cts != null)
+            {
+                try { cts.Cancel(); } catch { }
+                cts.Dispose();
             }
         }
 
@@ -771,6 +890,7 @@ namespace FuncOverlay
             CloseAllMediaPopups();
             _openSelectPopups.Clear();
             _mediaViews.Clear();
+            _blinkingDots.Clear();
             _draggingPluginId = null;
 
             PluginsCanvas.Children.Clear();
@@ -1150,6 +1270,7 @@ namespace FuncOverlay
                     }
                 }
 
+                _blinkingDots.RemoveAll(d => string.Equals(d.PluginId, pluginId, StringComparison.OrdinalIgnoreCase));
                 bodyHost.Child = BuildInteractiveGrayPluginBody(pluginId, payload);
 
                 if (focusedInputId != null &&
@@ -3235,7 +3356,11 @@ namespace FuncOverlay
                         RepeatBehavior = RepeatBehavior.Forever,
                         EasingFunction = new SineEase { EasingMode = EasingMode.EaseInOut }
                     };
-                    dot.BeginAnimation(UIElement.OpacityProperty, blinkAnim);
+                    _blinkingDots.Add((pluginId, dot, blinkAnim));
+                    if (_isOverlayVisible)
+                    {
+                        dot.BeginAnimation(UIElement.OpacityProperty, blinkAnim);
+                    }
                 }
 
                 buttonBox.Child = dot;
@@ -3485,11 +3610,9 @@ namespace FuncOverlay
         protected override void OnClosed(EventArgs e)
         {
             SystemEvents.DisplaySettingsChanged -= OnDisplaySettingsChanged;
-            if (_keyboardHookId != IntPtr.Zero)
-            {
-                UnhookWindowsHookEx(_keyboardHookId);
-                _keyboardHookId = IntPtr.Zero;
-            }
+            _mediaSessionService.HardwareMediaKeyInterceptChanged -= OnHardwareMediaKeyInterceptChanged;
+            CancelTrayWorkingSetTrim();
+            UninstallKeyboardHook();
             ClearSecondaryWindows();
             _mediaSessionService.Dispose();
             _pluginHostService.StopAllPlugins();
@@ -3961,8 +4084,23 @@ namespace FuncOverlay
                 }
             }
 
+            public void StopAnimations()
+            {
+                _titleText.BeginAnimation(Canvas.LeftProperty, null);
+                Canvas.SetLeft(_titleText, 0);
+                _artistText.BeginAnimation(Canvas.LeftProperty, null);
+                Canvas.SetLeft(_artistText, 0);
+            }
+
+            public void ResumeAnimations()
+            {
+                RefreshTitleMarquee(force: true);
+                RefreshArtistMarquee(force: true);
+            }
+
             private void RefreshTitleMarquee(bool force)
             {
+                if (!_owner._isOverlayVisible) return;
                 double vw = _titleViewport.ActualWidth;
                 double speed = Math.Clamp(_config.marqueeSpeedPxPerSec, 8.0, 80.0);
                 string key = $"{_titleText.Text}|{Math.Round(vw)}|{speed:F1}";
@@ -3973,6 +4111,7 @@ namespace FuncOverlay
 
             private void RefreshArtistMarquee(bool force)
             {
+                if (!_owner._isOverlayVisible) return;
                 double vw = _artistViewport.ActualWidth;
                 double speed = Math.Clamp(_config.marqueeSpeedPxPerSec, 8.0, 80.0);
                 string key = $"{_artistText.Text}|{Math.Round(vw)}|{speed:F1}";

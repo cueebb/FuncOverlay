@@ -655,8 +655,10 @@ namespace FuncOverlay.Core
         private Action _requestReposition = () => { };
         private Action _syncSettingsUi = () => { };
 
+        private readonly object _pythonResolveLock = new object();
         private string? _cachedPythonExe;
         private string? _cachedPythonPrefixArgs;
+        private bool _pythonResolveAttempted;
         private bool _reportedMissingPython = false;
 
         public event Action<string, PluginRenderPayload>? PluginRenderReceived;
@@ -925,24 +927,66 @@ namespace FuncOverlay.Core
             }
         }
 
+        public void PreWarmPythonResolverAsync(IEnumerable<PluginFolderItem> folders)
+        {
+            bool hasPythonPlugin = false;
+            foreach (var f in folders)
+            {
+                if (!f.Metadata.enabled) continue;
+                string entry = (f.Metadata.entryPoint ?? string.Empty).Trim();
+                string lang = (f.Metadata.language ?? string.Empty).Trim().ToLowerInvariant();
+                if (lang == "python" || entry.EndsWith(".py", StringComparison.OrdinalIgnoreCase))
+                {
+                    hasPythonPlugin = true;
+                    break;
+                }
+            }
+            if (!hasPythonPlugin) return;
+
+            _ = Task.Run(() =>
+            {
+                lock (_pythonResolveLock)
+                {
+                    if (!_pythonResolveAttempted && string.IsNullOrEmpty(_cachedPythonExe))
+                    {
+                        _pythonResolveAttempted = true;
+                        ResolveWorkingPython(out _cachedPythonExe, out _cachedPythonPrefixArgs);
+                    }
+                }
+            });
+        }
+
         private Process? TrySpawnPython(string scriptPath, string workingDir)
         {
-            if (string.IsNullOrEmpty(_cachedPythonExe))
+            string? exe;
+            string? prefix;
+            lock (_pythonResolveLock)
             {
-                ResolveWorkingPython(out _cachedPythonExe, out _cachedPythonPrefixArgs);
+                if (string.IsNullOrEmpty(_cachedPythonExe))
+                {
+                    _pythonResolveAttempted = true;
+                    ResolveWorkingPython(out _cachedPythonExe, out _cachedPythonPrefixArgs);
+                }
+                exe = _cachedPythonExe;
+                prefix = _cachedPythonPrefixArgs;
             }
 
-            if (!string.IsNullOrEmpty(_cachedPythonExe))
+            if (!string.IsNullOrEmpty(exe))
             {
-                Process? p = LaunchPythonWithExecutable(_cachedPythonExe, _cachedPythonPrefixArgs ?? string.Empty, scriptPath, workingDir);
+                Process? p = LaunchPythonWithExecutable(exe, prefix ?? string.Empty, scriptPath, workingDir);
                 if (p != null) return p;
 
-                _cachedPythonExe = null;
-                _cachedPythonPrefixArgs = null;
-                ResolveWorkingPython(out _cachedPythonExe, out _cachedPythonPrefixArgs);
-                if (!string.IsNullOrEmpty(_cachedPythonExe))
+                lock (_pythonResolveLock)
                 {
-                    return LaunchPythonWithExecutable(_cachedPythonExe, _cachedPythonPrefixArgs ?? string.Empty, scriptPath, workingDir);
+                    _cachedPythonExe = null;
+                    _cachedPythonPrefixArgs = null;
+                    ResolveWorkingPython(out _cachedPythonExe, out _cachedPythonPrefixArgs);
+                    exe = _cachedPythonExe;
+                    prefix = _cachedPythonPrefixArgs;
+                }
+                if (!string.IsNullOrEmpty(exe))
+                {
+                    return LaunchPythonWithExecutable(exe, prefix ?? string.Empty, scriptPath, workingDir);
                 }
             }
 

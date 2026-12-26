@@ -148,15 +148,27 @@ namespace FuncOverlay.Core
         private string? _selectedSourceId;
         private volatile bool _hasExplicitSourceOverride;
         private volatile bool _selectedSessionAlive;
+        private bool _lastInterceptState;
         private bool _isActive;
         private int _refreshInFlight;
 
         public event Action<MediaSnapshot>? SnapshotUpdated;
+        public event Action<bool>? HardwareMediaKeyInterceptChanged;
 
         public MediaSnapshot LatestSnapshot { get; private set; } = new MediaSnapshot();
 
         public bool ShouldInterceptHardwareMediaKeys =>
             _hasExplicitSourceOverride && _selectedSessionAlive && !string.IsNullOrWhiteSpace(_selectedSourceId);
+
+        private void NotifyInterceptStateChanged()
+        {
+            bool needed = ShouldInterceptHardwareMediaKeys;
+            if (needed != _lastInterceptState)
+            {
+                _lastInterceptState = needed;
+                HardwareMediaKeyInterceptChanged?.Invoke(needed);
+            }
+        }
 
         public MediaSessionService(Dispatcher dispatcher)
         {
@@ -315,6 +327,7 @@ namespace FuncOverlay.Core
                 _hasExplicitSourceOverride = false;
                 _selectedSessionAlive = false;
                 _selectedSourceId = null;
+                NotifyInterceptStateChanged();
                 ReplayMediaVirtualKey(fallbackVk);
             }
             catch (Exception ex)
@@ -365,6 +378,7 @@ namespace FuncOverlay.Core
             {
                 _selectedSessionAlive = _hasExplicitSourceOverride;
             }
+            NotifyInterceptStateChanged();
 
             if (focusWindow && !string.IsNullOrEmpty(_selectedSourceId))
             {
@@ -435,10 +449,12 @@ namespace FuncOverlay.Core
                     _hasExplicitSourceOverride = false;
                     _selectedSourceId = null;
                 }
+                NotifyInterceptStateChanged();
             }
             catch
             {
                 _selectedSessionAlive = false;
+                NotifyInterceptStateChanged();
             }
         }
 
@@ -497,6 +513,7 @@ namespace FuncOverlay.Core
                 _selectedSessionAlive = !string.IsNullOrEmpty(_selectedSourceId) &&
                     sessionList.Any(s => string.Equals(s.SourceAppUserModelId, _selectedSourceId, StringComparison.OrdinalIgnoreCase));
             }
+            NotifyInterceptStateChanged();
             snap.selectedSourceId = selected.SourceAppUserModelId ?? string.Empty;
             snap.selectedSourceName = FormatFriendlyAppName(snap.selectedSourceId);
 
@@ -548,6 +565,10 @@ namespace FuncOverlay.Core
                 artBase64 = await ReadThumbnailBase64Async(mediaProps.Thumbnail).ConfigureAwait(false);
                 if (!string.IsNullOrEmpty(artBase64))
                 {
+                    if (_artCache.Count >= 6)
+                    {
+                        _artCache.Clear();
+                    }
                     _artCache[snap.selectedSourceId] = (artCacheKey, artBase64);
                 }
                 else
@@ -727,6 +748,10 @@ namespace FuncOverlay.Core
         public void Dispose()
         {
             Stop();
+            _hasExplicitSourceOverride = false;
+            _selectedSessionAlive = false;
+            _selectedSourceId = null;
+            NotifyInterceptStateChanged();
             if (_manager != null && _sessionsChangedSubscribed)
             {
                 try { _manager.SessionsChanged -= OnManagerSessionsChanged; } catch { }
